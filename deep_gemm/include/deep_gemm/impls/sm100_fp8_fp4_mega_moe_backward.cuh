@@ -1751,7 +1751,7 @@ template <
     uint32_t kNumThreads =
         kNumNonEpilogueThreads + kNumEpilogueThreads +
         768,
-    bool kConsumeDyBlocks = false, int kSplitPhase = 0>
+    bool kConsumeDyBlocks = false, int kSplitPhase = 0, bool kCommClaim = false>
 __device__ __forceinline__ void
 sm100_fp8_fp4_mega_moe_backward_wave_impl_body(
     const int* expert_counts,
@@ -1880,6 +1880,13 @@ sm100_fp8_fp4_mega_moe_backward_wave_impl_body(
     constexpr uint32_t kSwizzleCDMode = 128;
 
     DG_STATIC_ASSERT(kSplitPhase == 0 || kSplitPhase == 1 || kSplitPhase == 2 || kSplitPhase == 4, "Invalid split phase");
+    // Comm claim: every phase hands out work through workspace counters, so the kernel finishes with any
+    // number of resident CTAs. Only the multi-rank MXFP4 trainer path (serial phases) is supported.
+    DG_STATIC_ASSERT(!kCommClaim ||
+        (kNumRanks > 1 && !kBF16Mode && kSplitPhase == 0 && !kConsumeDyBlocks && !kTraceKernel &&
+         kDirectRemoteGradX && kCompileW13Dgrad && !kInputsPrepared && !kDispatchInputsPrepared &&
+         kRouteWeightMode == RouteWeightMode::PreDown),
+        "Comm claim requires the multi-rank MXFP4 PRE_DOWN direct grad-x path");
     DG_STATIC_ASSERT(kSplitPhase == 0 ||
         (kBF16Mode && ((kNumRanks == 6 && (kNumExperts == 150 || kNumExperts == 22)) ||
                       (kNumRanks == 8 && kNumExperts == 112) ||
@@ -2145,6 +2152,183 @@ sm100_fp8_fp4_mega_moe_backward_wave_impl_body(
         barrier_start_ptr + 2 * kNumStages +
         2 * kNumEpilogueStages + kNumDispatchWarps);
 
+    // Comm claim. Work is handed out from counters that follow the grid
+    // state words, so any number of resident CTAs finishes the launch. GEMM
+    // phases claim N-block pairs through a per-cluster ring; the other phases
+    // claim virtual CTA slots and run the stock loop for that slot. Each tile
+    // and row runs the same code as the stock kernel, so results match bit
+    // for bit. The last CTA to exit resets the counters.
+    constexpr uint32_t kCcRecClaim = 0, kCcDgradClaim = 1, kCcW13Claim = 2;
+    constexpr uint32_t kCcDq2Claim = 3, kCcDq13Claim = 4, kCcPullClaim = 5;
+    constexpr uint32_t kCcXPoolClaim = 6, kCcClearClaim = 7, kCcRouteClaim = 8;
+    constexpr uint32_t kCcPadClaim = 9, kCcRecDone = 10, kCcPullDone = 11;
+    constexpr uint32_t kCcClearDone = 12, kCcDgradDone = 13, kCcW13Done = 14;
+    constexpr uint32_t kCcExit = 15, kCcRankTicket = 16, kCcRankFlag = 20;
+    constexpr uint32_t kNumCcCounters = 32;
+    constexpr uint32_t kCcRouteDone = 24;
+    constexpr uint32_t kCcPullChunk = 4, kCcRouteChunk = 4;
+    constexpr uint32_t kCcXPoolNamedBarrierIdx = 14;
+    constexpr uint32_t kCcRingStages = 4;
+    constexpr uint32_t kCcVirtFactor = 8;
+    constexpr uint32_t kCcSentinel = 0xffffffffu;
+    constexpr uint32_t kCcRecomputeRingWarps = 13;
+    constexpr uint32_t kCcDgradRingWarps = 5 + 2 * (kNumDgradEpilogueThreads / 32);
+    uint32_t* cc_counters = phase_count + 2;
+    auto* cc_smem_base = reinterpret_cast<uint8_t*>(
+        (reinterpret_cast<unsigned long long>(tmem_ptr_in_smem + 1) + 15ull) & ~15ull);
+    auto* cc_ring_slots = reinterpret_cast<uint4*>(cc_smem_base);
+    auto* cc_ring_full = reinterpret_cast<Barrier*>(cc_smem_base + kCcRingStages * sizeof(uint4));
+    auto* cc_ring_empty = cc_ring_full + kCcRingStages;
+    auto* cc_cta_slot = reinterpret_cast<uint32_t*>(cc_ring_empty + kCcRingStages);
+    auto* cc_xpool_slot = cc_cta_slot + 2;
+    auto* cc_route_slot = cc_cta_slot + 8;
+    uint32_t cc_cta_parity = 0;
+    uint32_t cc_ring_stage = 0, cc_ring_phase = 0, cc_ring_tiles = 0;
+
+    const auto cc_st_release = [](uint32_t* ptr, const uint32_t value) {
+        asm volatile("st.release.gpu.global.u32 [%0], %1;" :: "l"(ptr), "r"(value) : "memory");
+    };
+    // Every CTA thread calls this; thread 0 claims and shared memory broadcasts.
+    const auto cc_claim_cta = [&](const uint32_t idx) -> uint32_t {
+        if (threadIdx.x == 0)
+            cc_cta_slot[cc_cta_parity] = ptx::atomic_add(cc_counters + idx, 1u);
+        __syncthreads();
+        const uint32_t value = cc_cta_slot[cc_cta_parity];
+        cc_cta_parity ^= 1;
+        return value;
+    };
+    const auto cc_total_blocks = [&](const uint32_t m_tile, const uint32_t num_ns) {
+        uint32_t total = 0;
+        for (uint32_t i = 0; i < kNumExperts; ++i)
+            total += math::ceil_div(static_cast<uint32_t>(__ldg(expert_counts + i)), m_tile) * num_ns;
+        return total;
+    };
+    const auto cc_total_tokens = [&]() {
+        uint32_t total = 0;
+        for (uint32_t i = 0; i < kNumExperts; ++i)
+            total += static_cast<uint32_t>(__ldg(expert_counts + i));
+        return total;
+    };
+    const auto cc_wait_count = [&](const uint32_t idx, const uint32_t expected) {
+        comm::wait_until([&]() { return ptx::ld_acq(cc_counters + idx) >= expected; }, [&]() {
+            printf("DeepGEMM backward claim wait timeout: rank=%d, sm=%u, counter=%u, value=%u, expected=%u\n",
+                   backward_sym_buffer.rank_idx, blockIdx.x, idx, ptx::ld_acq(cc_counters + idx), expected);
+        });
+    };
+    // One thread runs the cross-rank barrier; same protocol as comm::nvlink_barrier.
+    const auto cc_rank_barrier = [&](const uint32_t tag) {
+        auto* counter_ptr = backward_workspace.get_nvl_barrier_counter_ptr();
+        const auto status = ptx::ld_acq(counter_ptr) & 3;
+        const auto signal_phase = status & 1, signal_sign = status >> 1;
+        auto* signal_ptr = backward_workspace.get_nvl_barrier_signal_ptr(signal_phase);
+        __threadfence_system();
+        for (uint32_t r = 0; r < kNumRanks; ++r)
+            ptx::red_add_rel_sys(backward_sym_buffer.map(signal_ptr, r), signal_sign ? -1 : 1);
+        ptx::red_add(counter_ptr, 1u);
+        const int target = signal_sign ? 0 : static_cast<int>(kNumRanks);
+        comm::wait_until([&]() { return ptx::ld_acq_sys(signal_ptr) == target; }, [&]() {
+            printf("DeepGEMM backward claim NVLink barrier timeout: rank=%d, signal=%d, target=%d, tag=%u\n",
+                   backward_sym_buffer.rank_idx, ptx::ld_acq_sys(signal_ptr), target, tag);
+        });
+    };
+    // One thread per caller. The first caller on this rank runs the barrier.
+    const auto cc_rank_barrier_once = [&](const uint32_t idx) {
+        // Barrier 2 exists only for FixedTopK; keep every rank in the same order.
+        const uint32_t prev = idx == 3 && kCombineOrderMode != CombineOrderMode::FixedTopK ? 1 : idx - 1;
+        if (idx > 0) {
+            comm::wait_until([&]() { return ptx::ld_acq(cc_counters + kCcRankFlag + prev) != 0; }, [&]() {
+                printf("DeepGEMM backward claim rank order timeout: rank=%d, idx=%u%c",
+                       backward_sym_buffer.rank_idx, idx, 10);
+            });
+        }
+        if (ptx::atomic_add(cc_counters + kCcRankTicket + idx, 1u) == 0) {
+            cc_rank_barrier(idx);
+            cc_st_release(cc_counters + kCcRankFlag + idx, 1u);
+        } else {
+            comm::wait_until([&]() { return ptx::ld_acq(cc_counters + kCcRankFlag + idx) != 0; }, [&]() {
+                printf("DeepGEMM backward claim rank flag timeout: rank=%d, idx=%u\n",
+                       backward_sym_buffer.rank_idx, idx);
+            });
+        }
+    };
+    const auto cc_init_ring = [&](const uint32_t num_consumer_warps) {
+        if constexpr (kCommClaim) {
+            #pragma unroll
+            for (uint32_t i = 0; i < kCcRingStages; ++i) {
+                cc_ring_full[i].init(1);
+                cc_ring_empty[i].init(num_consumer_warps);
+            }
+        }
+    };
+    // Leader CTA warp 3: claim N-block pairs and publish them to both CTAs.
+    const auto cc_ring_produce = [&](uint32_t* claim_ptr, const uint32_t num_ns, const uint32_t m_tile) {
+        const uint32_t num_n_pairs = num_ns / 2;
+        uint32_t stage = 0, phase_bit = 0;
+        uint32_t expert_idx = 0, pair_base = 0, pool_block_offset = 0;
+        uint32_t num_tokens = static_cast<uint32_t>(__ldg(expert_counts));
+        uint32_t num_pairs = math::ceil_div(num_tokens, m_tile) * num_n_pairs;
+        while (true) {
+            cc_ring_empty[stage].wait(phase_bit ^ 1);
+            uint32_t ticket = 0;
+            if (lane_idx == 0)
+                ticket = ptx::atomic_add(claim_ptr, 1u);
+            ticket = __shfl_sync(0xffffffff, ticket, 0);
+            while (expert_idx < kNumExperts && ticket >= pair_base + num_pairs) {
+                pair_base += num_pairs;
+                pool_block_offset += math::ceil_div(num_tokens, BLOCK_M);
+                if (++expert_idx < kNumExperts) {
+                    num_tokens = static_cast<uint32_t>(__ldg(expert_counts + expert_idx));
+                    num_pairs = math::ceil_div(num_tokens, m_tile) * num_n_pairs;
+                }
+            }
+            uint4 task = make_uint4(kCcSentinel, 0u, 0u, 0u);
+            if (expert_idx < kNumExperts) {
+                const uint32_t local = ticket - pair_base;
+                const uint32_t m_block_idx = local / num_n_pairs;
+                const uint32_t n_pair = local - m_block_idx * num_n_pairs;
+                const uint32_t valid_m = cute::min(num_tokens - m_block_idx * m_tile, m_tile);
+                task = make_uint4(expert_idx, pool_block_offset, m_block_idx, (n_pair * 2) | (valid_m << 16));
+            }
+            if (lane_idx < 2) {
+                cc_ring_full[stage].arrive_and_expect_tx(sizeof(uint4), lane_idx);
+                ptx::st_async_cluster(cc_ring_slots + stage, task, lane_idx, cc_ring_full[stage]);
+            }
+            __syncwarp();
+            stage = stage == kCcRingStages - 1 ? 0 : stage + 1;
+            phase_bit ^= stage == 0;
+            if (task.x == kCcSentinel)
+                break;
+        }
+        // Consumers do not release the sentinel slot. Wait for every other
+        // slot so no remote arrive is in flight when the ring is reinitialized.
+        #pragma unroll
+        for (uint32_t i = 1; i < kCcRingStages; ++i) {
+            cc_ring_empty[stage].wait(phase_bit ^ 1);
+            stage = stage == kCcRingStages - 1 ? 0 : stage + 1;
+            phase_bit ^= stage == 0;
+        }
+    };
+    // Every consumer warp of both CTAs walks the ring in the same order.
+    const auto cc_ring_consume = [&](const auto& func) {
+        while (true) {
+            cc_ring_full[cc_ring_stage].wait(cc_ring_phase);
+            const uint4 task = cc_ring_slots[cc_ring_stage];
+            const uint32_t stage = cc_ring_stage;
+            cc_ring_stage = cc_ring_stage == kCcRingStages - 1 ? 0 : cc_ring_stage + 1;
+            cc_ring_phase ^= cc_ring_stage == 0;
+            if (task.x == kCcSentinel)
+                break;
+            __syncwarp();
+            if (lane_idx == 0) {
+                ptx::fence_acq_rel_cta();
+                cc_ring_empty[stage].arrive(0u);
+            }
+            ++cc_ring_tiles;
+            func(task.x, task.y, task.z,
+                 (task.w & 0xffffu) + cute::block_rank_in_cluster(), task.w >> 16);
+        }
+    };
+
     constexpr uint32_t kNumAccumTmemCols = UMMA_N * kNumEpilogueStages;
     constexpr uint32_t kNumSFATmemCols = kSplitPhase == 4 ? 0 : SF_BLOCK_M / 32;
     constexpr uint32_t kNumSFBTmemCols = kSplitPhase == 4 ? 0 : SF_BLOCK_N / 32;
@@ -2203,9 +2387,13 @@ sm100_fp8_fp4_mega_moe_backward_wave_impl_body(
         comm::cluster_sync_with_relaxed_arrive();
         uint32_t dequant_phase = 0;
 
-        for (uint32_t tile_idx = blockIdx.x;
+        constexpr uint32_t kNumDq2Units = kCommClaim ? kNumSMs * kCcVirtFactor : 1;
+        for (uint32_t dq_unit = kCommClaim ? cc_claim_cta(kCcDq2Claim) : 0;
+             dq_unit < kNumDq2Units;
+             dq_unit = kCommClaim ? cc_claim_cta(kCcDq2Claim) : kNumDq2Units)
+        for (uint32_t tile_idx = kCommClaim ? dq_unit : blockIdx.x;
              tile_idx < kNumDequantTiles;
-             tile_idx += kNumSMs) {
+             tile_idx += kCommClaim ? kNumDq2Units : kNumSMs) {
             const uint32_t n_tile_idx =
                 tile_idx % kNumDequantNTiles;
             const uint32_t k_expert_tile_idx =
@@ -2355,9 +2543,13 @@ sm100_fp8_fp4_mega_moe_backward_wave_impl_body(
                 launch_epoch ^ 0x80000000u;
             uint32_t w13_dequant_phase = 0;
 
-            for (uint32_t tile_idx = blockIdx.x;
+            constexpr uint32_t kNumDq13Units = kCommClaim ? kNumSMs * kCcVirtFactor : 1;
+            for (uint32_t dq_unit = kCommClaim ? cc_claim_cta(kCcDq13Claim) : 0;
+                 dq_unit < kNumDq13Units;
+                 dq_unit = kCommClaim ? cc_claim_cta(kCcDq13Claim) : kNumDq13Units)
+            for (uint32_t tile_idx = kCommClaim ? dq_unit : blockIdx.x;
                  tile_idx < kNumW13DequantTiles;
-                 tile_idx += kNumSMs) {
+                 tile_idx += kCommClaim ? kNumDq13Units : kNumSMs) {
                 const uint32_t n_tile_idx =
                     tile_idx % kNumW13DequantNTiles;
                 const uint32_t k_expert_tile_idx =
@@ -2525,6 +2717,7 @@ sm100_fp8_fp4_mega_moe_backward_wave_impl_body(
         #pragma unroll
         for (uint32_t i = 0; i < kNumDispatchWarps; ++i)
             dispatch_barriers[i]->init(1);
+        cc_init_ring(kCcRecomputeRingWarps);
         cutlass::arch::fence_barrier_init();
     } else if (warp_idx == 1) {
         Allocator().allocate(kNumTmemCols, tmem_ptr_in_smem);
@@ -2536,6 +2729,10 @@ sm100_fp8_fp4_mega_moe_backward_wave_impl_body(
     // Every role walks this deterministic schedule independently.  Pool offsets
     // are prefixes of ceil(count/BLOCK_M), matching the forward MegaMoE layout.
     const auto for_each_block = [&](const auto& func) {
+        if constexpr (kCommClaim) {
+            cc_ring_consume(func);
+            return;
+        }
         uint32_t next_assigned_block = blockIdx.x;
         uint32_t global_block = 0;
         uint32_t pool_block_offset = 0;
@@ -2770,6 +2967,10 @@ sm100_fp8_fp4_mega_moe_backward_wave_impl_body(
         }
     } else if (warp_idx == 3) {
         cutlass::arch::warpgroup_reg_dealloc<kNumProducerRegisters>();
+        if constexpr (kCommClaim) {
+            if (is_leader_cta)
+                cc_ring_produce(cc_counters + kCcRecClaim, kNumBlockNs, BLOCK_M);
+        }
     } else if (
         warp_idx <
         (kNumNonEpilogueThreads +
@@ -2817,6 +3018,14 @@ sm100_fp8_fp4_mega_moe_backward_wave_impl_body(
         if (epilogue_warp_idx == 0)
             cute::tma_store_wait<0>();
         __syncwarp();
+        if constexpr (kCommClaim) {
+            // Warp 0 issued and drained every TMA store of this CTA.
+            if (epilogue_warp_idx == 0 && lane_idx == 0) {
+                asm volatile("fence.proxy.async.global;" ::: "memory");
+                __threadfence();
+                ptx::red_add_rel(cc_counters + kCcRecDone, cc_ring_tiles);
+            }
+        }
       }
     }
     if (
@@ -2839,6 +3048,79 @@ sm100_fp8_fp4_mega_moe_backward_wave_impl_body(
             constexpr uint32_t kBeforeBackwardPullBarrierTag = 4;
             constexpr uint32_t kDispatchNamedBarrierIdx = 15;
 
+            if constexpr (kCommClaim) {
+            // Ranks staged grad-y before launch. Warps claim chunks of the
+            // global pool-row order, so any resident CTA can pull any row.
+            if (dispatch_thread_idx == 0)
+                cc_rank_barrier_once(0);
+            ptx::sync_aligned(kNumDispatchThreads, kDispatchNamedBarrierIdx);
+            auto* pull_buffer =
+                reinterpret_cast<cd_dtype_t*>(smem_buffer) +
+                dispatch_warp_idx * kHidden;
+            auto* pull_mbarrier = dispatch_barriers[dispatch_warp_idx];
+            uint32_t pull_mbarrier_phase = 0;
+            uint32_t expert_idx = 0, expert_base = 0, pool_block_offset = 0;
+            uint32_t num_tokens = static_cast<uint32_t>(__ldg(expert_counts));
+            uint32_t num_pulled = 0;
+            bool exhausted = false;
+            while (not exhausted) {
+                uint32_t chunk = 0;
+                if (lane_idx == 0)
+                    chunk = ptx::atomic_add(cc_counters + kCcPullClaim, 1u);
+                chunk = __shfl_sync(0xffffffff, chunk, 0);
+                for (uint32_t i = 0; i < kCcPullChunk; ++i) {
+                    const uint32_t global_token = chunk * kCcPullChunk + i;
+                    while (expert_idx < kNumExperts && global_token >= expert_base + num_tokens) {
+                        expert_base += num_tokens;
+                        pool_block_offset += math::ceil_div(num_tokens, BLOCK_M);
+                        if (++expert_idx < kNumExperts)
+                            num_tokens = static_cast<uint32_t>(__ldg(expert_counts + expert_idx));
+                    }
+                    if (expert_idx >= kNumExperts) {
+                        exhausted = true;
+                        break;
+                    }
+                    const uint32_t pool_row =
+                        pool_block_offset * BLOCK_M + (global_token - expert_base);
+                    const auto metadata = token_src_metadata[pool_row];
+                    const auto* remote_grad_y = backward_sym_buffer.map(
+                        backward_grad_y + static_cast<uint64_t>(metadata.token_idx) * kHidden,
+                        metadata.rank_idx);
+                    if (cute::elect_one_sync()) {
+                        ptx::tma_load_1d(pull_buffer, remote_grad_y, pull_mbarrier,
+                                         kHidden * sizeof(cd_dtype_t));
+                    }
+                    __syncwarp();
+                    if (cute::elect_one_sync()) {
+                        const auto* remote_weight = backward_sym_buffer.map(
+                            backward_topk_weights +
+                                static_cast<uint64_t>(metadata.token_idx) * num_topk +
+                                metadata.topk_idx,
+                            metadata.rank_idx);
+                        if (route_weights_fp32 != nullptr) {
+                            route_weights_fp32[pool_row] = *remote_weight;
+                        } else {
+                            route_weights[pool_row] = cd_dtype_t(*remote_weight);
+                        }
+                        ptx::mbarrier_arrive_and_set_tx(pull_mbarrier, kHidden * sizeof(cd_dtype_t));
+                        ptx::mbarrier_wait_and_flip_phase(pull_mbarrier, pull_mbarrier_phase);
+                        ptx::tma_store_1d(
+                            grad_y_unweighted_output + static_cast<uint64_t>(pool_row) * kHidden,
+                            pull_buffer, kHidden * sizeof(cd_dtype_t));
+                        cute::tma_store_arrive();
+                        ptx::tma_store_wait<0>();
+                    }
+                    __syncwarp();
+                    ++num_pulled;
+                }
+            }
+            __syncwarp();
+            if (lane_idx == 0 && num_pulled > 0) {
+                asm volatile("fence.proxy.async.global;" ::: "memory");
+                __threadfence();
+                ptx::red_add_rel(cc_counters + kCcPullDone, num_pulled);
+            }
+            } else {
             // All ranks stage their local BF16 grad-y before launch. This
             // system-scope barrier publishes those stores before remote TMA.
             trace_begin(3);
@@ -2950,6 +3232,7 @@ sm100_fp8_fp4_mega_moe_backward_wave_impl_body(
                         kDispatchNamedBarrierIdx);
                 });
             trace_end(4);
+            }
         }
     } else if (warp_idx >= 12) {
         // W13 wgrad needs the exact BF16 value represented by the forward
@@ -2967,6 +3250,19 @@ sm100_fp8_fp4_mega_moe_backward_wave_impl_body(
         const uint32_t x_thread_idx =
             (warp_idx - kFirstXPoolWarp) * 32 + lane_idx;
         if constexpr (!(kBF16Mode && kDispatchInputsPrepared)) {
+          constexpr uint32_t kNumXPoolUnits = kCommClaim ? kNumSMs * kCcVirtFactor : 1;
+          uint32_t cc_xpool_parity = 0;
+          const auto cc_xpool_claim = [&]() -> uint32_t {
+              if (x_thread_idx == 0)
+                  cc_xpool_slot[cc_xpool_parity] = ptx::atomic_add(cc_counters + kCcXPoolClaim, 1u);
+              ptx::sync_aligned(kNumXPoolThreads, kCcXPoolNamedBarrierIdx);
+              const uint32_t value = cc_xpool_slot[cc_xpool_parity];
+              cc_xpool_parity ^= 1;
+              return value;
+          };
+          for (uint32_t xp_unit = kCommClaim ? cc_xpool_claim() : 0;
+               xp_unit < kNumXPoolUnits;
+               xp_unit = kCommClaim ? cc_xpool_claim() : kNumXPoolUnits) {
           uint32_t pool_block_offset = 0;
           uint32_t global_pool_block = 0;
           #pragma unroll
@@ -2978,7 +3274,8 @@ sm100_fp8_fp4_mega_moe_backward_wave_impl_body(
                 math::ceil_div(num_tokens, BLOCK_M);
             for (uint32_t m_block_idx = 0; m_block_idx < num_blocks;
                  ++m_block_idx, ++global_pool_block) {
-                if (global_pool_block % kNumSMs != blockIdx.x)
+                if (global_pool_block % (kCommClaim ? kNumXPoolUnits : kNumSMs) !=
+                    (kCommClaim ? xp_unit : blockIdx.x))
                     continue;
                 const uint32_t valid_m = cute::min(
                     num_tokens - m_block_idx * BLOCK_M, BLOCK_M);
@@ -3069,6 +3366,7 @@ sm100_fp8_fp4_mega_moe_backward_wave_impl_body(
             }
               pool_block_offset += num_blocks;
           }
+          }
         }
     } else {
         constexpr uint32_t kNumIdleRegisters =
@@ -3078,7 +3376,7 @@ sm100_fp8_fp4_mega_moe_backward_wave_impl_body(
     }
 
     {
-        const auto clear_wgrad_padding_rows = [&]() {
+        const auto clear_wgrad_padding_rows = [&](const uint32_t pad_slot, const uint32_t pad_num_slots) {
             uint32_t pad_pool_block_offset = 0;
             uint32_t pad_global_block = 0;
             #pragma unroll
@@ -3094,8 +3392,8 @@ sm100_fp8_fp4_mega_moe_backward_wave_impl_body(
                         num_tokens - (num_blocks - 1) * BLOCK_M;
                     const uint32_t pool_block =
                         pad_pool_block_offset + num_blocks - 1;
-                    if (pad_global_block % kNumSMs ==
-                        blockIdx.x) {
+                    if (pad_global_block % pad_num_slots ==
+                        pad_slot) {
                         for (uint32_t linear = threadIdx.x;
                              linear <
                                  (BLOCK_M - last_valid) *
@@ -3250,7 +3548,43 @@ sm100_fp8_fp4_mega_moe_backward_wave_impl_body(
                 full_grid_phase_barrier(6);
             }
         }
-        if constexpr (kDirectRemoteGradX) {
+        if constexpr (kCommClaim) {
+            // Recompute tiles and pulled rows from every CTA must be visible
+            // before dgrad. Each rank finishes its pulls before the barrier
+            // that lets peers clear and reuse their combine planes.
+            if (threadIdx.x == 0) {
+                cc_wait_count(kCcRecDone, cc_total_blocks(BLOCK_M, kNumBlockNs));
+                cc_wait_count(kCcPullDone, cc_total_tokens());
+                cc_rank_barrier_once(1);
+            }
+            __syncthreads();
+            if constexpr (kCombineOrderMode == CombineOrderMode::FixedTopK) {
+                auto* combine_buffer = const_cast<cd_dtype_t*>(backward_grad_y);
+                const uint64_t num_plane_values =
+                    static_cast<uint64_t>(num_topk) *
+                    backward_workspace.num_max_tokens_per_rank * kHidden;
+                constexpr uint32_t kNumClearUnits = kNumSMs * kCcVirtFactor;
+                uint32_t num_cleared = 0;
+                for (uint32_t unit = cc_claim_cta(kCcClearClaim); unit < kNumClearUnits;
+                     unit = cc_claim_cta(kCcClearClaim)) {
+                    for (uint64_t linear = static_cast<uint64_t>(unit) * kNumThreads + threadIdx.x;
+                         linear < num_plane_values;
+                         linear += static_cast<uint64_t>(kNumClearUnits) * kNumThreads)
+                        combine_buffer[linear] = cd_dtype_t(0.0f);
+                    ++num_cleared;
+                }
+                // The final claim's __syncthreads orders every thread's stores.
+                if (threadIdx.x == 0) {
+                    __threadfence();
+                    if (num_cleared > 0)
+                        ptx::red_add_rel(cc_counters + kCcClearDone, num_cleared);
+                    cc_wait_count(kCcClearDone, kNumClearUnits);
+                    cc_rank_barrier_once(2);
+                }
+                __syncthreads();
+            }
+            asm volatile("fence.proxy.async.global;" ::: "memory");
+        } else if constexpr (kDirectRemoteGradX) {
             if constexpr (kNumRanks > 1) {
                 // backward_grad_y aliases combine plane zero. All ranks must
                 // finish remotely pulling it before any W13 dgrad epilogue
@@ -3336,6 +3670,10 @@ sm100_fp8_fp4_mega_moe_backward_wave_impl_body(
             }
         }
         const auto for_each_dgrad_block = [&](const auto& func) {
+            if constexpr (kCommClaim) {
+                cc_ring_consume(func);
+                return;
+            }
             uint32_t next_assigned_block = blockIdx.x;
             uint32_t global_block = 0;
             uint32_t pool_block_offset = 0;
@@ -3398,6 +3736,7 @@ sm100_fp8_fp4_mega_moe_backward_wave_impl_body(
                 tmem_empty_barriers[i]->init(
                     2 * kNumDgradEpilogueThreads);
             }
+            cc_init_ring(kCcDgradRingWarps);
             cutlass::arch::fence_barrier_init();
         }
         trace_begin(11);
@@ -3406,6 +3745,7 @@ sm100_fp8_fp4_mega_moe_backward_wave_impl_body(
 
         stage_idx = 0;
         phase = 0;
+        cc_ring_stage = 0, cc_ring_phase = 0, cc_ring_tiles = 0;
         if (warp_idx == 0) {
             // BF16 grad_y producer.  The 2-SM TMA instruction writes each
             // CTA's half-M operand and completes transactions on CTA0's
@@ -3467,7 +3807,14 @@ sm100_fp8_fp4_mega_moe_backward_wave_impl_body(
                              k_block_idx) *
                                 kNumDgradBlockNs +
                             n_block_idx;
-                        if constexpr (!kBF16Mode) {
+                        if constexpr (kCommClaim) {
+                            comm::wait_until([&]() {
+                                return ptx::ld_acq(weight_tile_states + weight_tile_idx) == launch_epoch;
+                            }, [&]() {
+                                printf("DeepGEMM backward claim W2 tile timeout: rank=%d, tile=%u%c",
+                                       backward_sym_buffer.rank_idx, weight_tile_idx, 10);
+                            });
+                        } else if constexpr (!kBF16Mode) {
                             while (ptx::ld_acq(
                                        weight_tile_states +
                                        weight_tile_idx) !=
@@ -3756,6 +4103,11 @@ sm100_fp8_fp4_mega_moe_backward_wave_impl_body(
                         ->wait(
                             (last / kNumEpilogueStages) & 1);
                 }
+            }
+        } else if (warp_idx == 3) {
+            if constexpr (kCommClaim) {
+                if (is_leader_cta)
+                    cc_ring_produce(cc_counters + kCcDgradClaim, kNumDgradBlockNs, BLOCK_M);
             }
         } else if (warp_idx >= 4) {
             const uint32_t epilogue_warp_idx = warp_idx - 4;
@@ -4557,6 +4909,13 @@ sm100_fp8_fp4_mega_moe_backward_wave_impl_body(
                     ptx::tcgen05_before_thread_sync();
                     tmem_empty_barriers[accum_stage]->arrive(0u);
                 });
+            if constexpr (kCommClaim) {
+                __syncwarp();
+                if (lane_idx == 0 && cc_ring_tiles > 0) {
+                    __threadfence();
+                    ptx::red_add_rel(cc_counters + kCcDgradDone, cc_ring_tiles);
+                }
+            }
 
         }
 
@@ -4576,7 +4935,15 @@ sm100_fp8_fp4_mega_moe_backward_wave_impl_body(
             // can otherwise read rows whose owning cluster has not stored
             // them yet.  Route-only autograd must take this barrier even when
             // W13 dgrad is compile-time disabled.
-            full_grid_phase_barrier(12);
+            if constexpr (kCommClaim) {
+                if (threadIdx.x == 0)
+                    cc_wait_count(kCcDgradDone, (kNumDgradEpilogueThreads / 32) *
+                                                cc_total_blocks(BLOCK_M, kNumDgradBlockNs));
+                __syncthreads();
+                asm volatile("fence.proxy.async.global;" ::: "memory");
+            } else {
+                full_grid_phase_barrier(12);
+            }
         }
 
         if constexpr (kCompileW13Dgrad) {
@@ -4832,6 +5199,37 @@ sm100_fp8_fp4_mega_moe_backward_wave_impl_body(
                 const uint32_t num_route_groups =
                     kNumSMs *
                     num_route_groups_per_cta;
+                uint32_t cc_route_row = 0, cc_route_end = 0, cc_route_base = 0, cc_route_rows = 0;
+                const auto cc_route_claim = [&]() -> uint32_t {
+                    if (++cc_route_row < cc_route_end)
+                        return cc_route_row;
+                    uint32_t chunk = 0;
+                    if (route_group_lane_idx == 0)
+                        chunk = ptx::atomic_add(cc_counters + kCcRouteClaim, 1u);
+                    if (route_group_threads > 32) {
+                        if (route_group_lane_idx == 0)
+                            cc_route_slot[route_group_idx] = chunk;
+                        // Barrier 0 is CTA-wide; groups use IDs 1-15.
+                        ptx::sync_aligned(route_group_threads, route_group_idx + 1);
+                        chunk = cc_route_slot[route_group_idx];
+                        ptx::sync_aligned(route_group_threads, route_group_idx + 1);
+                    } else {
+                        const uint32_t group_mask = route_group_threads == 32
+                            ? 0xffffffffu
+                            : ((1u << route_group_threads) - 1u) << (lane_idx & ~(route_group_threads - 1));
+                        chunk = __shfl_sync(group_mask, chunk, lane_idx & ~(route_group_threads - 1));
+                    }
+                    cc_route_row = chunk * kCcRouteChunk;
+                    cc_route_end = cc_route_row + kCcRouteChunk;
+                    return cc_route_row;
+                };
+                if constexpr (kCommClaim) {
+                    // Groups past the 15 barrier IDs take no rows.
+                    if (route_group_idx < num_route_groups_per_cta) {
+                        cc_route_row = 0xffffffffu;
+                        cc_route_row = cc_route_claim();
+                    }
+                }
                 uint32_t route_pool_block_offset = 0;
                 #pragma unroll
                 for (uint32_t expert_idx = 0;
@@ -4839,13 +5237,16 @@ sm100_fp8_fp4_mega_moe_backward_wave_impl_body(
                     const uint32_t num_tokens =
                         static_cast<uint32_t>(
                             __ldg(expert_counts + expert_idx));
-                    for (uint32_t token_idx = global_route_group;
+                    for (uint32_t token_idx = kCommClaim ? cc_route_row - cc_route_base : global_route_group;
                          route_group_idx < num_route_groups_per_cta &&
                              token_idx < num_tokens;
-                         token_idx += num_route_groups) {
+                         token_idx = kCommClaim ? cc_route_claim() - cc_route_base
+                                                : token_idx + num_route_groups) {
                         const uint32_t pool_row =
                             route_pool_block_offset * BLOCK_M +
                             token_idx;
+                        if constexpr (kCommClaim)
+                            ++cc_route_rows;
                         float grad_route = 0.0f;
                         if constexpr (false) {
                             float grad_y[
@@ -5146,6 +5547,14 @@ sm100_fp8_fp4_mega_moe_backward_wave_impl_body(
                     }
                     route_pool_block_offset +=
                         math::ceil_div(num_tokens, BLOCK_M);
+                    cc_route_base += num_tokens;
+                }
+                if constexpr (kCommClaim) {
+                    // Lane 0 of the group issued every local and remote route store.
+                    if (route_group_lane_idx == 0 && cc_route_rows > 0) {
+                        __threadfence_system();
+                        ptx::red_add_rel(cc_counters + kCcRouteDone, cc_route_rows);
+                    }
                 }
         }
         if constexpr (
@@ -5213,7 +5622,7 @@ sm100_fp8_fp4_mega_moe_backward_wave_impl_body(
         // Publish partial-block padding before either W13 or factor VJPs run.
 
         if constexpr (kClearWgradPadding && kSplitPhase == 1)
-            clear_wgrad_padding_rows();
+            clear_wgrad_padding_rows(blockIdx.x, kNumSMs);
       }  // W2 / SiTU / factor-input publication phase
 
         if constexpr (kCompileW13Dgrad && kSplitPhase != 1) {
@@ -5227,6 +5636,10 @@ sm100_fp8_fp4_mega_moe_backward_wave_impl_body(
 
             const auto for_each_w13_dgrad_block =
                 [&](const auto& func) {
+                    if constexpr (kCommClaim) {
+                        cc_ring_consume(func);
+                        return;
+                    }
                     uint32_t next_assigned_block =
                         blockIdx.x;
                     uint32_t global_block = 0;
@@ -5301,6 +5714,7 @@ sm100_fp8_fp4_mega_moe_backward_wave_impl_body(
                         2 *
                         kNumDgradEpilogueThreads);
                 }
+                cc_init_ring(kCcDgradRingWarps);
                 cutlass::arch::fence_barrier_init();
             }
             trace_begin(16);
@@ -5310,6 +5724,7 @@ sm100_fp8_fp4_mega_moe_backward_wave_impl_body(
 
             stage_idx = 0;
             phase = 0;
+            cc_ring_stage = 0, cc_ring_phase = 0, cc_ring_tiles = 0;
             if (warp_idx == 0) {
                 for_each_w13_dgrad_block(
                     [&](const uint32_t&,
@@ -5419,7 +5834,15 @@ sm100_fp8_fp4_mega_moe_backward_wave_impl_body(
                                          global_k_block_idx) *
                                             kNumW13DgradBlockNs +
                                         n_block_idx;
-                                if constexpr (!kBF16Mode) {
+                                if constexpr (kCommClaim) {
+                                    comm::wait_until([&]() {
+                                        return ptx::ld_acq(weight_tile_states + kNumW2WeightTileStates +
+                                                           weight_tile_idx) == w13_launch_epoch;
+                                    }, [&]() {
+                                        printf("DeepGEMM backward claim W13 tile timeout: rank=%d, tile=%u%c",
+                                               backward_sym_buffer.rank_idx, weight_tile_idx, 10);
+                                    });
+                                } else if constexpr (!kBF16Mode) {
                                     while (ptx::ld_acq(
                                                weight_tile_states +
                                                kNumW2WeightTileStates +
@@ -5655,6 +6078,11 @@ sm100_fp8_fp4_mega_moe_backward_wave_impl_body(
                                  kNumEpilogueStages) &
                                 1);
                     }
+                }
+            } else if (warp_idx == 3) {
+                if constexpr (kCommClaim) {
+                    if (is_leader_cta)
+                        cc_ring_produce(cc_counters + kCcW13Claim, kNumW13DgradBlockNs, UMMA_N);
                 }
             } else if (warp_idx >= 4) {
                 const uint32_t epilogue_warp_idx =
@@ -6291,11 +6719,29 @@ sm100_fp8_fp4_mega_moe_backward_wave_impl_body(
                                 accum_stage ^ 1]
                                 ->arrive(0u);
                     });
+                if constexpr (kCommClaim) {
+                    // Direct grad-x stores go to peer ranks.
+                    __syncwarp();
+                    if (lane_idx == 0 && cc_ring_tiles > 0) {
+                        __threadfence_system();
+                        ptx::red_add_rel(cc_counters + kCcW13Done, cc_ring_tiles);
+                    }
+                }
             }
         }
 
         trace_end(21);
-        if constexpr (kNumRanks > 1 && kSplitPhase != 1) {
+        if constexpr (kCommClaim) {
+            if (threadIdx.x == 0) {
+                cc_wait_count(kCcW13Done, (kNumDgradEpilogueThreads / 32) *
+                                          cc_total_blocks(UMMA_N, kNumW13DgradBlockNs));
+                if constexpr (kComputeRouteGrad)
+                    cc_wait_count(kCcRouteDone, cc_total_tokens());
+                __threadfence_system();
+                cc_rank_barrier_once(3);
+            }
+            __syncthreads();
+        } else if constexpr (kNumRanks > 1 && kSplitPhase != 1) {
             if constexpr (
                 kDirectRemoteGradX || kComputeRouteGrad) {
                 // Publish every direct grad-x and route-gradient NVLink store
@@ -6357,10 +6803,31 @@ sm100_fp8_fp4_mega_moe_backward_wave_impl_body(
         }
 
 
-        if constexpr (kClearWgradPadding && kSplitPhase == 0)
-            clear_wgrad_padding_rows();
+        if constexpr (kClearWgradPadding && kSplitPhase == 0) {
+            if constexpr (kCommClaim) {
+                constexpr uint32_t kNumPadUnits = kNumSMs * kCcVirtFactor;
+                for (uint32_t unit = cc_claim_cta(kCcPadClaim); unit < kNumPadUnits;
+                     unit = cc_claim_cta(kCcPadClaim))
+                    clear_wgrad_padding_rows(unit, kNumPadUnits);
+            } else {
+                clear_wgrad_padding_rows(blockIdx.x, kNumSMs);
+            }
+        }
 
         __syncthreads();
+        if constexpr (kCommClaim) {
+            // Every CTA of the grid passes here once; the last one resets the
+            // counters for the next launch.
+            if (threadIdx.x == 0) {
+                __threadfence();
+                if (ptx::atomic_add(cc_counters + kCcExit, 1u) == kNumSMs - 1) {
+                    #pragma unroll
+                    for (uint32_t i = 0; i < kNumCcCounters; ++i)
+                        cc_st_release(cc_counters + i, 0u);
+                    __threadfence();
+                }
+            }
+        }
         trace_begin(20);
         comm::cluster_sync_with_relaxed_arrive();
         trace_end(20);
@@ -6403,7 +6870,7 @@ template <
     uint32_t kNumThreads =
         kNumNonEpilogueThreads + kNumEpilogueThreads +
         768,
-    bool kConsumeDyBlocks = false, int kSplitPhase = 0>
+    bool kConsumeDyBlocks = false, int kSplitPhase = 0, bool kCommClaim = false>
 CUTLASS_GLOBAL __launch_bounds__(kNumThreads, 1) void
 sm100_fp8_fp4_mega_moe_backward_wave_impl(
     const int* expert_counts,
@@ -6466,7 +6933,7 @@ sm100_fp8_fp4_mega_moe_backward_wave_impl(
         kWriteGradXPool, kClearWgradPadding, kComputeRouteGrad, kTraceKernel,
         kVectorizedGradXStore, kWideGradXStore, kSituBeta, kSituLinearBeta,
         kSeparateW13, kNumNonEpilogueThreads, kNumEpilogueThreads, kNumThreads,
-        kConsumeDyBlocks, kSplitPhase>(
+        kConsumeDyBlocks, kSplitPhase, kCommClaim>(
         expert_counts, backward_sym_buffer, backward_workspace, backward_grad_y,
         backward_x, backward_topk_weights, backward_grad_route, token_src_metadata,
         num_topk, num_pool_rows, num_acts_rows, acts_sf_stride,
@@ -6513,7 +6980,7 @@ template <
     uint32_t kNumThreads =
         kNumNonEpilogueThreads + kNumEpilogueThreads +
         768,
-    bool kConsumeDyBlocks = false, int kSplitPhase = 0>
+    bool kConsumeDyBlocks = false, int kSplitPhase = 0, bool kCommClaim = false>
 CUTLASS_GLOBAL __maxnreg__(56) void
 sm100_fp8_fp4_mega_moe_backward_wave_impl_pipeline(
     const int* expert_counts,
@@ -6576,7 +7043,7 @@ sm100_fp8_fp4_mega_moe_backward_wave_impl_pipeline(
         kWriteGradXPool, kClearWgradPadding, kComputeRouteGrad, kTraceKernel,
         kVectorizedGradXStore, kWideGradXStore, kSituBeta, kSituLinearBeta,
         kSeparateW13, kNumNonEpilogueThreads, kNumEpilogueThreads, kNumThreads,
-        kConsumeDyBlocks, kSplitPhase>(
+        kConsumeDyBlocks, kSplitPhase, kCommClaim>(
         expert_counts, backward_sym_buffer, backward_workspace, backward_grad_y,
         backward_x, backward_topk_weights, backward_grad_route, token_src_metadata,
         num_topk, num_pool_rows, num_acts_rows, acts_sf_stride,
