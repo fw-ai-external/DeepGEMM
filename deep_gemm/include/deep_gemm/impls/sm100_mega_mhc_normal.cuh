@@ -20,7 +20,7 @@
 #include <deep_gemm/scheduler/mega_mhc_normal.cuh>
 #include <deep_gemm/epilogue/sm100_mega_mhc_normal.cuh>
 
-// Serving c2e49f5 kernel, retained for the Normal specialization only.
+// Serving c2e49f5 kernel for Normal and SM-capped Shifted mHC.
 namespace deep_gemm::mega_mhc_normal {
 
 using namespace layout::mega_mhc_normal;
@@ -33,7 +33,7 @@ constexpr uint32_t kNumTokenRowsPerLane = 2;
 // Persistent mHC with static grid-stride roles and TMA-native layouts.
 // Norm receives one arrival only after Shifted X1 stores and statistics are committed.
 template <uint32_t kHidden, uint32_t kNumSplits, uint32_t kNumSMs,
-          bool kStoreBF16, bool kStoreFP8, uint32_t SF_BLOCK_M>
+          bool kStoreBF16, bool kStoreFP8, uint32_t SF_BLOCK_M, bool kIsShifted = false>
 CUTLASS_GLOBAL void __launch_bounds__(kNumThreads, 1)
     sm100_mega_mhc_normal_impl(const __grid_constant__ cute::TmaDescriptor tensor_map_residual,
                         const __grid_constant__ cute::TmaDescriptor tensor_map_x,
@@ -48,7 +48,6 @@ CUTLASS_GLOBAL void __launch_bounds__(kNumThreads, 1)
                         void* gmem_scratch,
                         uint64_t* gmem_split_barriers) {
 #if (defined(__CUDA_ARCH__) and (__CUDA_ARCH__ >= 1000)) or defined(__CLION_IDE__)
-    constexpr bool kIsShifted = false;
     using Allocator = cute::TMEM::Allocator1Sm;
     // Each Post worker occupies exactly one WG; the role dispatch hardwires two of them.
     constexpr uint32_t kNumPostWGs = 2;

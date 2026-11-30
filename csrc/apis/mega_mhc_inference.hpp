@@ -66,8 +66,9 @@ static_assert(mhc_layout::BLOCK_K * mhc_layout::kDefaultNumSplits ==
  *     shared-expert layout and requires shared_sf_block_m > 0.
  *     Split barriers are allocated per stream and must be initialized before
  *     CUDA Graph capture; calls sharing them, including replays of graphs
- *     captured on that stream, must execute in order. Both backends use
- *     cooperative launches; Shifted also requires the full SM count.
+ *     captured on that stream, must execute in order. All paths use cooperative
+ *     launches. Shifted uses the upstream kernel at the full SM count and the
+ *     legacy kernel when the configured SM count is capped.
  */
 static void mega_mhc(
     const torch::Tensor& x,
@@ -209,18 +210,17 @@ static void mega_mhc(
     const auto num_sms = runtime->get_num_sms();
     // GEMM and routed SF differ only in strides and share one primary writer.
     const auto& y_primary_sf = y_routed_sf.has_value() ? y_routed_sf : y_gemm_sf;
-    if (not is_shifted) {
-        mega_mhc_normal::sm100_mega_mhc_normal(
-            x, residual, post_mix, comb_res_mix, fn, mix_scales, mix_bases,
+    if (not is_shifted or num_sms < jit->device.get_num_sms()) {
+        mega_mhc_normal::sm100_mega_mhc_legacy(
+            x, residual, post_mix, comb_res_mix, shifted_prev_mix, fn, mix_scales, mix_bases,
             hc_norm_eps, hc_pre_eps, hc_post_scale, sinkhorn_eps, num_sinkhorn_iters,
-            rmsnorm_weight, rmsnorm_eps, new_residual, new_post_mix, new_comb_res_mix,
+            rmsnorm_weight, rmsnorm_eps, new_residual, new_prev_mix, new_post_mix, new_comb_res_mix,
             y_bf16, y_fp8, y_primary_sf, y_shared_sf,
             shared_sf_block_m, rmsnorm_scale, num_tokens, hidden, num_sms);
         return;
     }
 
     // Keep the upstream Shifted full-SM grid and zero-based counter protocol.
-    DG_HOST_ASSERT(num_sms == jit->device.get_num_sms());
     const auto num_m_blocks = mhc_layout::Workspace<>::get_num_m_blocks(static_cast<uint32_t>(num_tokens));
     const auto num_splits = get_num_splits(num_m_blocks, static_cast<uint32_t>(hidden), static_cast<uint32_t>(num_sms));
     const auto num_mhc_scratch_bytes = mhc_layout::Workspace<>::get_num_scratch_bytes(num_m_blocks, num_splits);

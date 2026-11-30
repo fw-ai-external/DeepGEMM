@@ -17,7 +17,7 @@ namespace deep_gemm::mega_mhc_normal {
 
 namespace mhc_layout = layout::mega_mhc_normal;
 
-// Preserve the serving Normal split heuristic.
+// Preserve the serving split heuristic for Normal and capped Shifted.
 static uint32_t get_num_splits(uint32_t num_m_blocks, uint32_t hidden, uint32_t num_sms) {
     if (heuristics_runtime->get_deterministic_algorithms())
         return mhc_layout::kDefaultNumSplits;
@@ -43,16 +43,16 @@ static torch::Tensor get_split_barriers(const torch::TensorOptions& options) {
     return split_barriers;
 }
 
-static void sm100_mega_mhc_normal(
+static void sm100_mega_mhc_legacy(
     const torch::Tensor& x, const torch::Tensor& residual,
     const torch::Tensor& post_mix, const torch::Tensor& comb_res_mix,
-    const torch::Tensor& fn,
+    const std::optional<torch::Tensor>& shifted_prev_mix, const torch::Tensor& fn,
     const torch::Tensor& mix_scales, const torch::Tensor& mix_bases,
     const float& hc_norm_eps, const float& hc_pre_eps, const float& hc_post_scale,
     const float& sinkhorn_eps, const int& num_sinkhorn_iters,
     const torch::Tensor& rmsnorm_weight, const float& rmsnorm_eps,
     const torch::Tensor& new_residual,
-    const torch::Tensor& new_post_mix,
+    const std::optional<torch::Tensor>& new_prev_mix, const torch::Tensor& new_post_mix,
     const torch::Tensor& new_comb_res_mix,
     const std::optional<torch::Tensor>& y_bf16,
     const std::optional<torch::Tensor>& y_fp8,
@@ -63,7 +63,15 @@ static void sm100_mega_mhc_normal(
     const auto num_m_blocks = mhc_layout::Workspace<>::get_num_m_blocks(num_tokens);
     const auto num_splits = get_num_splits(num_m_blocks, hidden, num_sms);
     const auto num_scratch_bytes = mhc_layout::Workspace<>::get_num_scratch_bytes(num_m_blocks, num_splits);
-    const auto scratch = torch::empty({static_cast<int64_t>(num_scratch_bytes)}, x.options().dtype(torch::kByte));
+    const bool is_shifted = shifted_prev_mix.has_value();
+    // Shifted materializes BF16 X1 even when only FP8 is requested.
+    const bool needs_bf16_scratch = is_shifted and not y_bf16.has_value();
+    const auto num_bf16_scratch_bytes = needs_bf16_scratch ? static_cast<int64_t>(num_tokens) * hidden * x.element_size() : 0;
+    const auto scratch = torch::empty({static_cast<int64_t>(num_scratch_bytes) + num_bf16_scratch_bytes},
+                                      x.options().dtype(torch::kByte));
+    const auto y_bf16_storage = needs_bf16_scratch ? scratch.narrow(0, num_scratch_bytes, num_bf16_scratch_bytes).
+                                                     view(torch::kBFloat16).view({num_tokens, hidden})
+                                                   : y_bf16.value_or(x);
     const auto split_barriers = get_split_barriers(x.options());
 
     const auto make_hidden_tma_desc = [&](const torch::Tensor& tensor) {
@@ -86,9 +94,9 @@ static void sm100_mega_mhc_normal(
     DG_HOST_ASSERT(smem_size <= SM100ArchSpec::smem_capacity);
 
     if (deep_jit::get_env<int>("DG_PRINT_CONFIGS")) {
-        printf("Mega normal mHC: T=%d, H=%d, splits=%d, IO/Fn/A stages=%u/%u/%u, "
+        printf("Mega legacy %s mHC: T=%d, H=%d, SMs=%d, splits=%d, IO/Fn/A stages=%u/%u/%u, "
                "threads=%u, shared memory=%d\n",
-               num_tokens, hidden, num_splits,
+               is_shifted ? "shifted" : "normal", num_tokens, hidden, num_sms, num_splits,
                mhc_layout::kNumIOStages, mhc_layout::kNumFnStages, mhc_layout::kNumAStages,
                mhc_layout::kNumThreads, smem_size);
     }
@@ -107,11 +115,15 @@ static void sm100_mega_mhc_normal(
     const auto tensor_map_comb_res_mix = make_coeff_tma_desc(
         comb_res_mix, mhc_layout::kNumRoutes * mhc_layout::kNumRoutes, mhc_layout::kSwizzleMode / 2);
     const auto tensor_map_new_residual = make_residual_tma_desc(new_residual);
+    // Normal still passes valid but unused Shifted descriptors.
+    const auto tensor_map_prev_mix = is_shifted ? make_coeff_tma_desc(*shifted_prev_mix, mhc_layout::kNumRoutes, 0)
+                                                : tensor_map_post_mix;
+    const auto tensor_map_y_bf16 = is_shifted ? make_hidden_tma_desc(y_bf16_storage) : tensor_map_x;
 
     const mhc_layout::MixArgs mix_args = {
         .scales = mix_scales.data_ptr<float>(),
         .bases = mix_bases.data_ptr<float>(),
-        .new_prev_mix = nullptr,
+        .new_prev_mix = is_shifted ? new_prev_mix->data_ptr<float>() : nullptr,
         .new_post_mix = new_post_mix.data_ptr<float>(),
         .new_comb_res_mix = new_comb_res_mix.data_ptr<float>(),
         .hc_norm_eps = hc_norm_eps,
@@ -126,7 +138,7 @@ static void sm100_mega_mhc_normal(
         .new_residual = reinterpret_cast<const nv_bfloat16*>(new_residual.data_ptr()),
         .eps = rmsnorm_eps,
         .scale = rmsnorm_scale,
-        .y_bf16 = y_bf16 ? reinterpret_cast<nv_bfloat16*>(y_bf16->data_ptr()) : nullptr,
+        .y_bf16 = is_shifted or y_bf16.has_value() ? reinterpret_cast<nv_bfloat16*>(y_bf16_storage.data_ptr()) : nullptr,
         .y_fp8 = y_fp8.has_value() ? reinterpret_cast<__nv_fp8_e4m3*>(y_fp8->data_ptr()) : nullptr,
         .y_primary_sf = y_primary_sf.has_value() ? reinterpret_cast<uint32_t*>(y_primary_sf->data_ptr<int32_t>()) : nullptr,
         .y_primary_sf_stride_token = y_primary_sf.has_value() ? y_primary_sf->stride(0) : 0,
@@ -136,7 +148,7 @@ static void sm100_mega_mhc_normal(
     };
 
     // Compile
-    const auto kernel = jit->compile("sm100_mega_mhc_normal", std::format(R"(
+    const auto kernel = jit->compile(is_shifted ? "sm100_mega_mhc_shifted_legacy" : "sm100_mega_mhc_normal", std::format(R"(
 #include <deep_gemm/impls/sm100_mega_mhc_normal.cuh>
 
 using namespace deep_gemm::mega_mhc_normal;
@@ -144,14 +156,14 @@ using namespace deep_gemm::mega_mhc_normal;
 static void __instantiate_kernel() {{
     auto ptr = reinterpret_cast<void*>(&sm100_mega_mhc_normal_impl<
         {}, {}, {},
-        {}, {}, {}
+        {}, {}, {}, {}
     >);
 }};
 )",
         hidden, num_splits, num_sms,
         y_bf16.has_value(),
         norm_args.y_fp8 != nullptr,
-        shared_sf_block_m));
+        shared_sf_block_m, is_shifted));
 
     // %gridid repeats on graph replay. This stream-ordered reset matches the
     // serving patch; cudaGridDependencySynchronize orders it even with PDL.
@@ -168,9 +180,9 @@ static void __instantiate_kernel() {{
         tensor_map_fn,
         tensor_map_post_mix,
         tensor_map_comb_res_mix,
-        tensor_map_post_mix, // unused shifted-prev descriptor
+        tensor_map_prev_mix,
         tensor_map_new_residual,
-        tensor_map_x, // unused shifted-only Y descriptor
+        tensor_map_y_bf16,
         mix_args,
         norm_args,
         scratch.data_ptr(),

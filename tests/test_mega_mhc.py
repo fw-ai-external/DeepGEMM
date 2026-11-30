@@ -443,10 +443,9 @@ def test_mega_mhc() -> None:
 @test_filter(lambda: get_arch_major() == 10)
 @torch.no_grad()
 def test_mega_mhc_graph_replay() -> None:
-    # Replays of one captured graph reuse %gridid, so the split barriers are tagged by an epoch instead.
-    # Back-to-back replays with different inputs (stream-ordered copies, no host sync) make stale partials
-    # visible if replays could observe the previous replay's completed tags.
-    # `is_shifted=False` exercises normal mHC (`shifted_prev_mix=None`); `is_shifted=True` exercises shifted mHC.
+    # Back-to-back replays with different inputs (stream-ordered copies, no host sync) catch stale
+    # split barrier state. Normal resets its grid-tagged barriers on replay; full-SM Shifted
+    # balances its counters back to zero.
     assert deep_gemm.mega_mhc_supports_graph_replay is True
 
     def make_case_inputs(num_tokens: int, hidden: int, seed: int, is_shifted: bool):
@@ -489,6 +488,66 @@ def test_mega_mhc_graph_replay() -> None:
             print(f' > graph replay x{num_replays}: {sf_layout:5} T={num_tokens:5}, H={hidden}, '
                   f'shifted={int(is_shifted)}: bitwise equal to eager')
 
+
+@test_filter(lambda: get_arch_major() == 10)
+@torch.no_grad()
+def test_mega_mhc_shifted_capped() -> None:
+    assert deep_gemm.mega_mhc_supports_graph_replay is True
+    previous_sms = deep_gemm.get_num_sms()
+    full_sms = torch.cuda.get_device_properties(torch.cuda.current_device()).multi_processor_count
+    # Use an odd grid smaller than the split count to force multiple producer waves.
+    cap = min(7, full_sms - 1)
+    assert cap > 0
+    stream = torch.cuda.Stream()
+    cases = []
+    try:
+        deep_gemm.set_num_sms(cap)
+        stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(stream):
+            for tokens, hidden, layout in ((65, 4096, 'bf16'), (129, 7168, 'extra')):
+                inputs, _ = make_inputs(tokens, hidden, 3030)
+                eager_outputs = make_outputs(inputs, layout)
+                shared_sf_block_m = eager_outputs.get('shared_sf_block_m', 0)
+                reference = mhc_reference(**inputs, sf_layout=layout, shared_sf_block_m=shared_sf_block_m)
+                run_mega_mhc(inputs, eager_outputs)
+                check_correctness(logical_outputs(eager_outputs), logical_outputs(reference, shared_sf_block_m),
+                                  ('capped shifted', cap, tokens, layout))
+
+                graph_outputs = make_outputs(inputs, layout)
+                overrides = {'y_bf16': None} if layout == 'extra' else {}
+                names = logical_outputs(graph_outputs).keys() - overrides.keys()
+                x_versions = (inputs['x'].clone(), -inputs['x'])
+                expected = []
+                for x in x_versions:
+                    inputs['x'].copy_(x)
+                    run_mega_mhc(inputs, eager_outputs)
+                    actual = logical_outputs(eager_outputs)
+                    expected.append({name: actual[name].clone() for name in names})
+
+                stream.synchronize()
+                graph = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(graph, stream=stream):
+                    run_mega_mhc(inputs, graph_outputs, **overrides)
+                cases.append((graph, inputs, graph_outputs, names, x_versions, expected))
+
+            # Replay must use the recorded cap, not the current host-side setting.
+            deep_gemm.set_num_sms(full_sms)
+            replay_outputs = []
+            for replay_idx in range(8):
+                version = replay_idx % 2
+                for graph, inputs, outputs, names, x_versions, expected in reversed(cases):
+                    inputs['x'].copy_(x_versions[version])
+                    graph.replay()
+                    actual = logical_outputs(outputs)
+                    replay_outputs.append(({name: actual[name].clone() for name in names}, expected[version]))
+        stream.synchronize()
+        for replay_idx, (actual, expected) in enumerate(replay_outputs):
+            for name, tensor in actual.items():
+                assert_bitwise_equal(tensor, expected[name], f'Capped Shifted replay {replay_idx}: {name}')
+    finally:
+        deep_gemm.set_num_sms(previous_sms)
+
+
 if __name__ == '__main__':
     torch.manual_seed(0)
 
@@ -498,4 +557,5 @@ if __name__ == '__main__':
     test_mega_mhc_api_contract()
     test_mega_mhc_graph_replay()
     test_mega_mhc_normal()
+    test_mega_mhc_shifted_capped()
     test_mega_mhc()
