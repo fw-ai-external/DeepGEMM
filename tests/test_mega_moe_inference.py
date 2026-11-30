@@ -62,6 +62,35 @@ def _cast_fp8_for_mega_moe_inference(x: torch.Tensor) -> Tuple[torch.Tensor, tor
     return x_fp8, x_sf, x_sf_tma
 
 
+def _situ_only_kwargs(activation: str, situ_beta: Optional[float],
+                      situ_linear_beta: Optional[float]) -> dict:
+    """Return the SiTU-only kernel kwargs, enforcing the native API's contract.
+
+    ``fp8_fp4_mega_moe_inference`` asserts that ``situ_beta``/``situ_linear_beta`` are unset
+    unless the activation is SiTU, so forwarding the CLI defaults for SwiGLU/GeGLU would raise.
+    """
+    if activation != 'situ':
+        assert situ_beta is None and situ_linear_beta is None, \
+            f'SiTU parameters require `--activation situ`, got `{activation}`'
+        return {}
+    return dict(situ_beta=situ_beta, situ_linear_beta=situ_linear_beta)
+
+
+def test_situ_kwargs_are_only_forwarded_for_situ() -> None:
+    # CPU-only regression check for the SiTU-only kwarg contract (the fused runs need SM100).
+    assert _situ_only_kwargs('swiglu', None, None) == {}
+    assert _situ_only_kwargs('geglu', None, None) == {}
+    assert _situ_only_kwargs('situ', 4.0, 25.0) == dict(situ_beta=4.0, situ_linear_beta=25.0)
+    assert _situ_only_kwargs('situ', None, None) == dict(situ_beta=None, situ_linear_beta=None)
+    for activation in ('swiglu', 'geglu'):
+        for situ_beta, situ_linear_beta in ((4.0, None), (None, 25.0), (4.0, 25.0)):
+            try:
+                _situ_only_kwargs(activation, situ_beta, situ_linear_beta)
+            except AssertionError:
+                continue
+            raise AssertionError(f'{activation} accepted SiTU-only kwargs ({situ_beta}, {situ_linear_beta})')
+
+
 def _reference_gated_fp8(x, weights, args):
     gate, up = x.chunk(2, dim=-1)
     if args.activation_clamp is not None:
@@ -169,6 +198,8 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
     output_dtype = torch.float32 if args.output_dtype == 'fp32' else torch.bfloat16
     fp32_output = output_dtype == torch.float32
     assert not (fp32_output and is_bf16xbf16), 'FP32 output requires FP8/FP4 Mega MoE'
+    # SiTU-only knobs must not leak into SwiGLU/GeGLU calls: the native API rejects them.
+    situ_kwargs = _situ_only_kwargs(args.activation, args.situ_beta, args.situ_linear_beta)
 
     # Allocate symmetric memory
     buffer = deep_gemm.get_symm_buffer_for_mega_moe_inference(
@@ -293,8 +324,8 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
             activation=args.activation, activation_clamp=args.activation_clamp,
             fast_math=bool(args.fast_math))
         if not is_bf16xbf16:
-            kernel_kwargs.update(rms_weights=rms_weights if args.rms_norm else None, rms_eps=args.rms_eps,
-                                 situ_beta=args.situ_beta, situ_linear_beta=args.situ_linear_beta)
+            kernel_kwargs.update(rms_weights=rms_weights if args.rms_norm else None,
+                                 rms_eps=args.rms_eps, **situ_kwargs)
         if num_shared_experts > 0:
             kernel_kwargs.update(
                 shared_l1_weights=transformed_shared_l1_weights,
@@ -667,15 +698,26 @@ def _activation_worker(local_rank: int, num_ranks: int):
     def reference(activation, **situ_kwargs):
         return _mega_moe_reference(x_deq, topk_idx, topk_weights, l1_deq, l2_deq, activation, **situ_kwargs)
 
+    def assert_situ_kwargs_rejected(activation):
+        # The native API rejects SiTU-only kwargs for other activations instead of silently ignoring
+        # them, so the CLI path in `test()` must not forward `--situ-*` outside SiTU. The guard fires
+        # before any kernel launch, so no result is produced by the failing call.
+        try:
+            run(activation, situ_beta=4.0, situ_linear_beta=25.0)
+        except RuntimeError as ex:
+            assert 'SiTU' in str(ex), f'{activation}: unexpected error: {ex}'
+        else:
+            raise AssertionError(f'{activation} accepted SiTU-only kwargs')
+
     tolerance = 2e-4
     swiglu_ref = reference('swiglu')
     for activation in ('swiglu', 'geglu'):
-        # Unset SiTU parameters leave SwiGLU / GeGLU exactly as before; SiTU parameters are ignored by them
+        # Unset SiTU parameters leave SwiGLU / GeGLU exactly as before; set ones are rejected
         y = run(activation)
         diff = calc_diff(y, reference(activation))
         assert diff < tolerance, f'{activation}: {diff=}'
         assert torch.equal(y, run(activation, situ_beta=None, situ_linear_beta=None)), activation
-        assert torch.equal(y, run(activation, situ_beta=4.0, situ_linear_beta=25.0)), activation
+        assert_situ_kwargs_rejected(activation)
         dist_print(f' > {activation}: diff vs reference {diff:.2e}', once_in_node=True)
 
     for situ_beta, situ_linear_beta in ((4.0, 25.0), (4.0, None), (2.0, 3.0)):
