@@ -182,7 +182,31 @@ bf16_mega_gate(const torch::Tensor& x,
     return {topk_idx, topk_weights};
 }
 
+// Fireworks' packed sigmoid router uses this to check whether its split-K
+// implementation matches the native gate. Report the same heuristic as launch.
+static pybind11::dict get_bf16_mega_gate_config(const int& num_tokens, const int& hidden,
+                                               const int& num_routed_experts, const int& num_topk) {
+    DG_HOST_ASSERT(jit->device.get_arch_major() == 10);
+    DG_HOST_ASSERT(num_tokens > 0 and num_tokens <= static_cast<int>(mega_gate_layout::kNumMaxTokens));
+    DG_HOST_ASSERT(hidden > 0 and hidden % static_cast<int>(mega_gate_layout::BLOCK_K) == 0);
+    DG_HOST_ASSERT(num_routed_experts > 0 and num_routed_experts <= 512 and
+                   num_routed_experts % static_cast<int>(mega_gate_layout::kNumExpertsPerLaneVector) == 0);
+    DG_HOST_ASSERT(num_topk > 0 and num_topk <= num_routed_experts and num_topk <= 32);
+    const auto config = get_mega_gate_config(num_tokens, hidden, num_routed_experts, runtime->get_num_sms());
+    pybind11::dict result;
+    result["block_tokens"] = config.block_tokens;
+    result["num_mma_ctas"] = config.num_mma_ctas;
+    result["num_split_k"] = config.num_split_k;
+    result["num_expert_groups"] = config.num_expert_groups;
+    result["num_gate_warpgroups"] = config.num_gate_threads / 128;
+    result["num_sms"] = config.num_launch_sms;
+    return result;
+}
+
 static void register_apis(pybind11::module_& m) {
+    m.def("get_bf16_mega_gate_config", &get_bf16_mega_gate_config,
+          py::arg("num_tokens"), py::arg("hidden"),
+          py::arg("num_routed_experts"), py::arg("num_topk"));
     m.def("bf16_mega_gate", &bf16_mega_gate,
           py::arg("x"), py::arg("weight"), py::arg("num_topk"),
           py::arg("use_shared_as_routed"), py::arg("num_shared_experts"),

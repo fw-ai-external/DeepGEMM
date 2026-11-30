@@ -63,7 +63,7 @@ from ._C import (
     m_grouped_bf16_gemm_nt_masked,
     k_grouped_bf16_gemm_tn_contiguous,
     # MegaGate kernels
-    bf16_mega_gate,
+    bf16_mega_gate, get_bf16_mega_gate_config,
     # Einsum kernels
     einsum,
     fp8_einsum,

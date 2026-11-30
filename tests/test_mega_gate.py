@@ -255,6 +255,9 @@ def test_mega_gate_sigmoid_bf16() -> None:
     # Exact BF16 products give FP32 logits which are not all BF16-representable.
     # This distinguishes pre-sigmoid rounding from rounding the sigmoid output.
     for tokens in (1, 65):
+        config = deep_gemm.get_bf16_mega_gate_config(tokens, 4096, 128, 8)
+        assert config['block_tokens'] >= 16
+        assert config['num_split_k'] >= 1 and 4096 % config['num_split_k'] == 0
         x = torch.zeros((tokens, 4096), dtype=torch.bfloat16, device='cuda')
         x[:, 0] = 1.0078125
         weight = torch.zeros((128, 4096), dtype=torch.bfloat16, device='cuda')
