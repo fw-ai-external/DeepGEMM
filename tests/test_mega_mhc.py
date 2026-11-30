@@ -364,9 +364,10 @@ def test_mega_mhc_normal() -> None:
         run_mega_mhc(inputs, outputs)
         if tokens == 0:
             continue
-        reference = mhc_reference(**inputs, sf_layout=layout,
-                                  shared_sf_block_m=outputs.get('shared_sf_block_m', 0))
-        check_correctness(logical_outputs(outputs), logical_outputs(reference), ('normal', tokens, layout))
+        shared_sf_block_m = outputs.get('shared_sf_block_m', 0)
+        reference = mhc_reference(**inputs, sf_layout=layout, shared_sf_block_m=shared_sf_block_m)
+        check_correctness(logical_outputs(outputs), logical_outputs(reference, shared_sf_block_m),
+                          ('normal', tokens, layout))
 
         x_versions = (inputs['x'].clone(), -inputs['x'])
         expected = []
