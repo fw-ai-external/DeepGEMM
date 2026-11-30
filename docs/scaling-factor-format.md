@@ -330,7 +330,7 @@ Additional rules:
 - **FP4 Q/KV data requires MX mode** — `q_sf` must be provided (attention.hpp:92).
 - SF shapes: `q_sf` is `[seq_len, num_heads]` (non-paged) or `[batch_size, next_n, num_heads]` (paged); `kv_sf` is 1-D `[seq_len_kv]`. Both contiguous.
 - MX SF granularity is per-32-element blocks along `head_dim` — with `head_dim <= 128` all (up to 4) UE8M0 exponents of one token/head fit in exactly **one `int32`**, hence the shapes above have no trailing K dimension.
-- The non-paged API returns compressed logits and requires a positive `max_seqlen_k`. Neither API cleans entries beyond each row's valid KV span; callers must mask them.
+- The non-paged API returns compressed logits for a positive `max_seqlen_k`. The fork also accepts `max_seqlen_k=0`, which selects its dense, cleaned compatibility shape instead of compression; see `docs/serving-mqa-compat.md`. Neither API cleans entries beyond each row's valid KV span; callers must mask them.
 - Weights and logits are BF16 on SM100 and FP32 on SM90; the output dtype is fixed by the architecture.
 - Paged variant: the KV SF is **fused into the byte cache**, not a separate tensor. `kv_cache` is `uint8` of shape `[num_kv_blocks, block_kv, 1, kv_head_dim + 4]` — per token, the value bytes (`head_dim` for FP8, `head_dim/2` for FP4) are followed by 4 SF bytes interpreted as `int32` (MX) or `float32` (non-MX) (attention.hpp:266-285).
 

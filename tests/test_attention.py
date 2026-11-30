@@ -773,10 +773,11 @@ def test_sparse_mqa_logits() -> None:
 
 
 def test_mqa_logits_entry_point_shapes():
-    """`fp8_fp4_mqa_logits` and `fp8_fp4_paged_mqa_logits` each carry two ABI shapes: the fork's explicit
-    `clean_logits` / `logits_dtype` call (kept as the default) and upstream #525's compressed,
-    architecture-dtyped call that passes only `max_seqlen_k`. Both must stay reachable, and the #525 shape must
-    stay bitwise identical to the fork shape with the architecture's dtype spelled out."""
+    """`fp8_fp4_mqa_logits` carries the fork's explicit `clean_logits` / `logits_dtype` shape (the default)
+    and upstream #525's compressed, architecture-dtyped shape that passes only `max_seqlen_k`;
+    `fp8_fp4_paged_mqa_logits` carries the fixed 2D and indexed varlen layouts. All must stay reachable, and
+    the #525 dense shape must stay bitwise identical to the fork shape with the architecture's dtype spelled
+    out."""
     if JIT_DRY_RUN or get_arch_major() not in (9, 10):
         return
     torch.manual_seed(525)
@@ -785,12 +786,15 @@ def test_mqa_logits_entry_point_shapes():
 
     # Dense prefill on a non-MX FP8 indexer cache (one float32 scale per KV token), which both architectures take
     seq_len, num_heads, head_dim, seq_len_kv = 512, 32, 128, 4096
-    max_seqlen_k = seq_len_kv - seq_len
+    # `max_seqlen_k` is the capacity of the compressed form, so it must equal the largest row span. Variable spans
+    # exercise that boundary: row `i` is valid for `spans[i] <= max_seqlen_k` compressed columns.
+    max_seqlen_k = seq_len_kv - seq_len + 1
     q = torch.randn(seq_len, num_heads, head_dim, device='cuda', dtype=torch.bfloat16)
     kv = torch.randn(seq_len_kv, head_dim, device='cuda', dtype=torch.bfloat16)
     weights = to_mqa_weights(torch.randn(seq_len, num_heads, device='cuda'), torch.float)
     starts = torch.zeros(seq_len, dtype=torch.int, device='cuda')
-    ends = torch.arange(seq_len, dtype=torch.int, device='cuda') + max_seqlen_k
+    spans = max_seqlen_k - (seq_len - 1 - torch.arange(seq_len, dtype=torch.int, device='cuda'))
+    ends = starts + spans
     q_in = (q.to(torch.float8_e4m3fn), None)
     kv_in = per_custom_dims_cast_to_fp8(kv, (0, ), False)
     reference, _ = ref_fp8_mqa_logits(q_in[0].float(), kv_in[0].float() * kv_in[1].unsqueeze(1), weights, starts, ends)
@@ -806,18 +810,36 @@ def test_mqa_logits_entry_point_shapes():
         deep_gemm.fp8_mqa_logits(q_in[0], kv_in, weights, starts, ends, clean_logits=True), dense,
         'fork fp8_mqa_logits wrapper')
 
-    # #525 shape: only `max_seqlen_k` is given, so the output stays compressed and takes the architecture's dtype
+    # Overload compatibility: the fork has always spelled dense logits as `max_seqlen_k=0`, so an explicit zero
+    # must not fall into the positive-only #525 branch. The positional bool form shares the same entry point.
+    dense_zero = deep_gemm.fp8_fp4_mqa_logits(
+        q=q_in, kv=kv_in, weights=weights, cu_seq_len_k_start=starts, cu_seq_len_k_end=ends, max_seqlen_k=0)
+    assert_bitwise_equal(dense_zero, dense, 'dense max_seqlen_k=0 compatibility')
+    assert_bitwise_equal(
+        deep_gemm.fp8_fp4_mqa_logits(q_in, kv_in, weights, starts, ends, True), dense,
+        'positional bool falls back to the fork dense shape')
+    dense_uncleaned = deep_gemm.fp8_fp4_mqa_logits(q_in, kv_in, weights, starts, ends, False)
+    assert dense_uncleaned.shape == (seq_len, seq_len_kv) and dense_uncleaned.dtype == torch.float32
+    assert_check(calc_diff(dense_uncleaned.masked_fill(~valid, 0),
+                           dense.masked_fill(~valid, 0)) < 1e-3)
+
+    # #525 shape: only a positive `max_seqlen_k` is given, so the output stays compressed and takes the
+    # architecture's dtype. The positional integer form must reach the same branch.
     compressed = deep_gemm.fp8_fp4_mqa_logits(
         q=q_in, kv=kv_in, weights=weights, cu_seq_len_k_start=starts, cu_seq_len_k_end=ends,
         max_seqlen_k=max_seqlen_k)
     assert compressed.shape == (seq_len, max_seqlen_k) and compressed.dtype == upstream_dtype
+    compressed_positional = deep_gemm.fp8_fp4_mqa_logits(
+        q_in, kv_in, weights, starts, ends, max_seqlen_k)
+    assert_bitwise_equal(compressed_positional, compressed, 'positional int selects the #525 shape')
     fork_compressed = deep_gemm.fp8_fp4_mqa_logits(
         q=q_in, kv=kv_in, weights=weights, cu_seq_len_k_start=starts, cu_seq_len_k_end=ends,
         clean_logits=False, max_seqlen_k=max_seqlen_k, logits_dtype=upstream_dtype)
     assert_bitwise_equal(fork_compressed, compressed, '#525 shape vs fork shape')
-    # Every row's valid span starts at zero and is at least `max_seqlen_k` long, so the compressed columns are
-    # directly comparable with the dense reference
-    assert_check(calc_diff(compressed.float(), reference[:, :max_seqlen_k]) < 1e-3)
+    # Row `i` has a valid span of `spans[i]` columns, so the compressed output only carries those columns.
+    compressed_valid = torch.arange(max_seqlen_k, device='cuda')[None, :] < spans[:, None]
+    assert_check(calc_diff(compressed.float()[compressed_valid],
+                           reference[:, :max_seqlen_k][compressed_valid]) < 1e-3)
 
     # Paged: #525's contract is the fork call with the architecture's dtype, on the fork's fixed 2D layout
     batch_size, next_n, block_kv, num_blocks = 2, 8, 64, 8
@@ -852,8 +874,61 @@ def test_mqa_logits_entry_point_shapes():
             q_paged.to(torch.float8_e4m3fn), fused_cache, paged_weights, context_lens_2d, block_table,
             paged_kwargs['schedule_meta'], max_context_len, clean_logits=False), paged_default,
         'fork fp8_paged_mqa_logits wrapper')
-    print(f' > entry-point shapes ({dtype_tag(upstream_dtype)} #525 vs FP32 fork): prefill and fixed paged OK, '
-          f'dense diff {calc_diff(dense.masked_fill(~valid, 0), reference.masked_fill(~valid, 0)):.1e}')
+
+    # Indexed SM100 paged layout: several requests flattened into `next_n == 1` rows, with `indices` mapping each
+    # row back to its request. Both the fork dtype and the #525 dtype must follow the same indexed path.
+    if arch_major == 10:
+        request_sizes = [2, 3]
+        indices = torch.arange(len(request_sizes), dtype=torch.int, device='cuda').repeat_interleave(
+            torch.tensor(request_sizes, dtype=torch.int, device='cuda'))
+        total_tokens = indices.numel()
+        offsets_within_request = torch.cat([
+            torch.arange(n, dtype=torch.int, device='cuda') for n in request_sizes])
+        request_context_lens = torch.tensor([4 * block_kv, 3 * block_kv], dtype=torch.int, device='cuda')
+        varlen_context_lens = request_context_lens[indices.long()] + offsets_within_request
+        max_context_lens_per_request = request_context_lens + torch.tensor(
+            [n - 1 for n in request_sizes], dtype=torch.int, device='cuda')
+        pages_per_request = ceil_div(max_context_lens_per_request, block_kv)
+        request_block_table = torch.zeros(
+            (len(request_sizes), int(pages_per_request.max())), dtype=torch.int, device='cuda')
+        page_begin = 0
+        for request_idx, num_pages in enumerate(pages_per_request.tolist()):
+            request_block_table[request_idx, :num_pages] = torch.arange(
+                page_begin, page_begin + num_pages, dtype=torch.int, device='cuda')
+            page_begin += num_pages
+        varlen_block_table = request_block_table[indices.long()].contiguous()
+        varlen_kv_cache = torch.randn((page_begin, block_kv, 1, head_dim), device='cuda', dtype=torch.bfloat16)
+        varlen_fused_cache, varlen_kv_simulated = kv_cache_cast_to_fp8(varlen_kv_cache)
+        q_varlen = torch.randn((total_tokens, 1, num_heads, head_dim), device='cuda', dtype=torch.bfloat16)
+        varlen_weights = to_mqa_weights(torch.randn((total_tokens, num_heads), device='cuda'), torch.float)
+        varlen_context_lens_2d = varlen_context_lens.view(-1, 1)
+        varlen_max_context_len = int(varlen_context_lens.max())
+        varlen_kwargs = dict(
+            q=(q_varlen.to(torch.float8_e4m3fn), None), kv_cache=varlen_fused_cache, weights=varlen_weights,
+            context_lens=varlen_context_lens_2d, block_table=varlen_block_table,
+            schedule_meta=deep_gemm.get_paged_mqa_logits_metadata(
+                varlen_context_lens_2d, block_kv, deep_gemm.get_num_sms(), indices),
+            max_context_len=varlen_max_context_len, indices=indices,
+        )
+        varlen_default = deep_gemm.fp8_fp4_paged_mqa_logits(**varlen_kwargs)
+        assert varlen_default.dtype == torch.float32
+        varlen_upstream = deep_gemm.fp8_fp4_paged_mqa_logits(**varlen_kwargs, logits_dtype=upstream_dtype)
+        assert varlen_upstream.dtype == upstream_dtype
+        varlen_reference = ref_paged_mqa_logits(
+            q_varlen.float(), varlen_kv_simulated, varlen_weights, varlen_context_lens,
+            varlen_block_table, varlen_max_context_len, True)
+        varlen_valid = torch.isfinite(varlen_reference)
+        assert_check(calc_diff(varlen_default[varlen_valid], varlen_reference[varlen_valid]) < 1e-3)
+        assert_check(calc_diff(varlen_upstream.float()[varlen_valid], varlen_reference[varlen_valid]) < 5e-3)
+        assert_bitwise_equal(
+            deep_gemm.fp8_paged_mqa_logits(
+                q_varlen.to(torch.float8_e4m3fn), varlen_fused_cache, varlen_weights,
+                varlen_context_lens_2d, varlen_block_table, varlen_kwargs['schedule_meta'],
+                varlen_max_context_len, clean_logits=False, indices=indices), varlen_default,
+            'fork indexed fp8_paged_mqa_logits wrapper')
+
+    print(f' > entry-point shapes ({dtype_tag(upstream_dtype)} #525 vs FP32 fork): prefill, fixed and indexed '
+          f'paged OK, dense diff {calc_diff(dense.masked_fill(~valid, 0), reference.masked_fill(~valid, 0)):.1e}')
 
 
 if __name__ == '__main__':

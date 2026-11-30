@@ -532,8 +532,11 @@ static torch::Tensor fp8_fp4_mqa_logits_upstream(const std::tuple<torch::Tensor,
 }
 
 // Positional form shared by both dense-prefill ABIs: a Python `bool` is the fork's `clean_logits` (dense, cleaned
-// and FP32 unless the keyword form below says otherwise), an integer is #525's `max_seqlen_k` (compressed, the
-// architecture's dtype). Python bools are `int` subclasses, so the two shapes have to be told apart by type.
+// and FP32 unless the keyword form below says otherwise), a positive integer is #525's `max_seqlen_k` (compressed,
+// the architecture's dtype), and integer zero is the fork's dense default (`clean_logits=True`, FP32). Python
+// bools are `int` subclasses, so the two shapes have to be told apart by type. Keeping zero on the fork path is
+// important: the fork has always spelled dense logits as `max_seqlen_k=0`, while #525 only accepts a positive
+// value for compressed output.
 static torch::Tensor fp8_fp4_mqa_logits_shape(const std::tuple<torch::Tensor, std::optional<torch::Tensor>>& q,
                                               const std::tuple<torch::Tensor, torch::Tensor>& kv,
                                               const torch::Tensor& weights,
@@ -547,7 +550,11 @@ static torch::Tensor fp8_fp4_mqa_logits_shape(const std::tuple<torch::Tensor, st
                                   schedule_meta);
     // Throws a `TypeError` for anything that is not an integer
     const auto max_seqlen_k = pybind11::cast<int>(clean_logits_or_max_seqlen_k);
-    DG_HOST_ASSERT(max_seqlen_k > 0);
+    DG_HOST_ASSERT(max_seqlen_k >= 0);
+    // Zero is the fork shape's dense spelling, not an empty compressed request
+    if (max_seqlen_k == 0)
+        return fp8_fp4_mqa_logits(q, kv, weights, cu_seq_len_k_start, cu_seq_len_k_end,
+                                  true, 0, torch::kFloat32, schedule_meta);
     return fp8_fp4_mqa_logits_upstream(q, kv, weights, cu_seq_len_k_start, cu_seq_len_k_end, max_seqlen_k,
                                        schedule_meta);
 }

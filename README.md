@@ -102,7 +102,9 @@ Take the non-paged version `fp8_fp4_mqa_logits` as an example. Its main inputs a
 - `max_seqlen_k`, the maximum valid KV span of any query row
 
 The output is compressed to `[seq_len, max_seqlen_k]`; row `i` stores its valid KV span starting at column zero.
-For each token `i` in `q`, it will iterate all tokens `j` from `[cu_seq_len_k_start[i], cu_seq_len_k_end[i])`,
+For the fork's dense compatibility shape, omit `max_seqlen_k` or pass `max_seqlen_k=0`; see
+[`docs/serving-mqa-compat.md`](docs/serving-mqa-compat.md) for the two call shapes and the paged dtype/indexed
+differences. For each token `i` in `q`, it will iterate all tokens `j` from `[cu_seq_len_k_start[i], cu_seq_len_k_end[i])`,
 and calculate the corresponding compressed logit as:
 
 ```python
