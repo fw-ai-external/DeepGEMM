@@ -22,7 +22,8 @@ static void sm100_bf16_mega_gate(const torch::Tensor& x, const torch::Tensor& we
                                  const mega_gate_layout::RoutingArgs& routing_args,
                                  const torch::Tensor& score_barriers,
                                  const int& num_tokens, const int& hidden,
-                                 const int& num_routed_experts, const int& num_topk) {
+                                 const int& num_routed_experts, const int& num_topk,
+                                 const mega_gate_layout::ScoringType scoring_type) {
     const auto num_aligned_experts = align(num_routed_experts, static_cast<int>(mega_gate_layout::kExpertAlignment));
 
     const auto config = get_mega_gate_config(num_tokens, hidden, num_routed_experts, runtime->get_num_sms());
@@ -51,7 +52,7 @@ static void __instantiate_kernel() {{
         {}, {},
         {},
         {}, {}, {},
-        {},
+        {}, static_cast<mega_gate_layout::ScoringType>({}),
         {}, {}, {}, {}, {}, {}, {}, {}
     >);
 }};
@@ -59,7 +60,7 @@ static void __instantiate_kernel() {{
         hidden, num_aligned_experts,
         config.num_gate_threads,
         config.num_mma_ctas, config.num_split_k, config.num_expert_groups,
-        num_topk,
+        num_topk, static_cast<uint32_t>(scoring_type),
         num_routed_experts != num_aligned_experts, bias.has_value(), image_token_mask.has_value(),
         mask.has_value(), fix_routing_mask.has_value(), force_random.has_value(),
         routing_args.to_physical_map != nullptr, routing_args.unmapped_topk_idx != nullptr));

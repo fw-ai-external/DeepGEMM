@@ -7,6 +7,12 @@
 
 namespace deep_gemm::layout::mega_gate {
 
+enum class ScoringType : uint32_t {
+    Sigmoid = 0,
+    SqrtSoftplus = 1,
+    SigmoidBF16 = 2,
+};
+
 static constexpr uint32_t BLOCK_K = 64;
 static constexpr uint32_t kSwizzleMode = 128;
 static constexpr uint32_t kNumNonEpilogueThreads = 128;

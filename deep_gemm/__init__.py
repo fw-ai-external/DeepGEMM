@@ -130,3 +130,8 @@ _C.init(os.path.dirname(os.path.abspath(__file__)))
 atexit.register(shutdown)
 
 __version__ = '2.9.4'
+
+# Serving capability markers. Normal mHC clears its tagged barriers before launch;
+# upstream Shifted mHC uses cooperative launches with reusable zero-based counters.
+bf16_mega_gate_supports_sigmoid_bf16 = True
+mega_mhc_supports_graph_replay = True

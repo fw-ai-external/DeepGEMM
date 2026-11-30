@@ -25,7 +25,7 @@ namespace mega_gate_layout = layout::mega_gate;
 template <uint32_t SHAPE_K, uint32_t kNumRoutedExperts,
           uint32_t kNumGateThreads,
           uint32_t kNumMmaCtas, uint32_t kNumSplitK, uint32_t kNumExpertGroups,
-          uint32_t kNumTopk,
+          uint32_t kNumTopk, mega_gate_layout::ScoringType kScoringType,
           bool kHasPaddedExperts, bool kHasBias, bool kHasImageTokenMask,
           bool kHasMask, bool kHasFixRoutingMask, bool kHasForceRandom,
           bool kHasPhysicalMap, bool kHasUnmappedTopkIdx>
@@ -281,11 +281,11 @@ sm100_bf16_mega_gate_impl(const __grid_constant__ cute::TmaDescriptor tensor_map
 
             const auto expert_group_base_idx = expert_group_idx * kNumExpertsPerGroup;
             constexpr bool kHasScoringBias = kHasBias or kHasImageTokenMask;
-            // sqrt-softplus is not linear: with split-K it is applied after summing the partials in the top-k loop,
+            // Scoring is not linear: with split-K it is applied after summing the partials in the top-k loop,
             // with a single split it is applied on store and the selected score is re-read
             constexpr bool kScoreOnStore = kHasScoringBias and kNumSplitK == 1;
             auto gate_is_valid = epilogue::mega_gate::sm100_store_tmem_scores_to_global<
-                                    kScoreOnStore, Workspace::kTokenStride, UMMA_M, kNumMmaCtas, kNumGateWarps>(
+                                    kScoreOnStore, kScoringType, Workspace::kTokenStride, UMMA_M, kNumMmaCtas, kNumGateWarps>(
                                         workspace.get_score_ptr(token_base_idx, split_k_idx),
                                         accum_stage_idx * UMMA_N,
                                         effective_umma_n, expert_group_base_idx,
@@ -349,7 +349,7 @@ sm100_bf16_mega_gate_impl(const __grid_constant__ cute::TmaDescriptor tensor_map
                             selected_expert_idx = static_cast<int>(fixed_expert_idx);
                             selected_unbiased_score = load_reduced_score(global_token_idx, static_cast<uint32_t>(selected_expert_idx));
                             if constexpr (not kScoreOnStore)
-                                selected_unbiased_score = epilogue::mega_gate::sqrt_softplus(selected_unbiased_score);
+                                selected_unbiased_score = epilogue::mega_gate::apply_scoring<kScoringType>(selected_unbiased_score);
                         }
                         epilogue::mega_gate::store_topk_token<kNumTopk, kHasUnmappedTopkIdx, kHasPhysicalMap>(
                             routing_args, routed_logical_count, global_token_idx, lane_idx, selected_expert_idx, selected_unbiased_score);
@@ -375,7 +375,7 @@ sm100_bf16_mega_gate_impl(const __grid_constant__ cute::TmaDescriptor tensor_map
                     const auto local_expert_base_idx = expert_wave_idx * kNumExpertsPerLaneVector;
                     auto& score_values = *reinterpret_cast<float (*)[kNumExpertsPerLaneVector]>(scores_local + local_expert_base_idx);
                     if constexpr (kHasScoringBias and kNumSplitK > 1)
-                        epilogue::mega_gate::sqrt_softplus(score_values);
+                        epilogue::mega_gate::apply_scoring<kScoringType>(score_values);
                     const float* bias_ptr = nullptr;
                     if constexpr (kHasBias)
                         bias_ptr = smem_bias;
@@ -417,10 +417,10 @@ sm100_bf16_mega_gate_impl(const __grid_constant__ cute::TmaDescriptor tensor_map
                     selected_unbiased_score = epilogue::mega_gate::select_warp_expert_value<kNumExpertWaves>(
                         unbiased_scores_local, selected_expert_idx);
                 }
-                // Without a bias the ranking is on raw scores (sqrt-softplus is monotonic), only the selected ones get activated
+                // Without bias, preserve legacy ranking on raw logits and score only the selected experts.
                 if constexpr (not kHasScoringBias) {
                     if (lane_idx < kNumTopk)
-                        selected_unbiased_score = epilogue::mega_gate::sqrt_softplus(selected_unbiased_score);
+                        selected_unbiased_score = epilogue::mega_gate::apply_scoring<kScoringType>(selected_unbiased_score);
                 }
 
                 epilogue::mega_gate::store_topk_token<kNumTopk, kHasUnmappedTopkIdx, kHasPhysicalMap>(

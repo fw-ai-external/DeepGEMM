@@ -250,6 +250,31 @@ def check_routing_controls() -> None:
 
 @test_filter(lambda: get_arch_major() == 10)
 @torch.no_grad()
+def test_mega_gate_sigmoid_bf16() -> None:
+    assert deep_gemm.bf16_mega_gate_supports_sigmoid_bf16 is True
+    # Exact BF16 products give FP32 logits which are not all BF16-representable.
+    # This distinguishes pre-sigmoid rounding from rounding the sigmoid output.
+    for tokens in (1, 65):
+        x = torch.zeros((tokens, 4096), dtype=torch.bfloat16, device='cuda')
+        x[:, 0] = 1.0078125
+        weight = torch.zeros((128, 4096), dtype=torch.bfloat16, device='cuda')
+        weight[:, 0] = torch.arange(-64, 64, device='cuda') / 32
+        logits = x[:, :1].float() * weight[:, 0].float()
+        for bias in (None, torch.linspace(0.28, -0.28, 128, device='cuda')):
+            for mode, scores in (('sigmoid_bf16', logits.bfloat16().float().sigmoid()),
+                                 ('sigmoid', logits.sigmoid())):
+                ranking = logits if bias is None else scores + bias
+                ids = ranking.topk(8, dim=1).indices
+                expected_weights = scores.gather(1, ids)
+                expected_weights /= expected_weights.sum(dim=1, keepdim=True)
+                got_ids, got_weights = deep_gemm.bf16_mega_gate(
+                    x, weight, 8, False, 0, 1.0, 0, scoring_func=mode, bias=bias)
+                assert_bitwise_equal(got_ids, ids, mode)
+                torch.testing.assert_close(got_weights, expected_weights, rtol=2e-6, atol=1e-7)
+
+
+@test_filter(lambda: get_arch_major() == 10)
+@torch.no_grad()
 def test_mega_gate_api_contract() -> None:
     torch.manual_seed(2)
 
@@ -310,4 +335,5 @@ def test_mega_gate_api_contract() -> None:
 
 if __name__ == '__main__':
     test_mega_gate_api_contract()
+    test_mega_gate_sigmoid_bf16()
     test_mega_gate()

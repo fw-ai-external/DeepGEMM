@@ -36,7 +36,37 @@ CUTLASS_DEVICE void sqrt_softplus(float (&values)[kNumValues]) {
         values[value_idx] = sqrtf(values[value_idx] > 20.0f ? values[value_idx] : softplus[value_idx]);
 }
 
-template <bool kScoreOnStore, uint32_t kScoreTokenStride,
+template <ScoringType kScoringType>
+CUTLASS_DEVICE float sigmoid_exponential(float value) {
+    if constexpr (kScoringType == ScoringType::SigmoidBF16)
+        value = static_cast<float>(cutlass::bfloat16_t(value));
+    return expf(-value);
+}
+
+template <ScoringType kScoringType>
+CUTLASS_DEVICE float apply_scoring(float value) {
+    if constexpr (kScoringType == ScoringType::SqrtSoftplus)
+        return sqrt_softplus(value);
+    else
+        return 1.0f / (1.0f + sigmoid_exponential<kScoringType>(value));
+}
+
+template <ScoringType kScoringType, uint32_t kNumValues>
+CUTLASS_DEVICE void apply_scoring(float (&values)[kNumValues]) {
+    if constexpr (kScoringType == ScoringType::SqrtSoftplus) {
+        sqrt_softplus(values);
+    } else {
+        float exponentials[kNumValues];
+        #pragma unroll
+        for (uint32_t idx = 0; idx < kNumValues; ++idx)
+            exponentials[idx] = sigmoid_exponential<kScoringType>(values[idx]);
+        #pragma unroll
+        for (uint32_t idx = 0; idx < kNumValues; ++idx)
+            values[idx] = 1.0f / (1.0f + exponentials[idx]);
+    }
+}
+
+template <bool kScoreOnStore, ScoringType kScoringType, uint32_t kScoreTokenStride,
           uint32_t UMMA_M, uint32_t kNumMmaCtas, uint32_t kNumGateWarps>
 CUTLASS_DEVICE bool sm100_store_tmem_scores_to_global(float* scores, const uint32_t& tmem_base_addr,
                                                       const uint32_t& effective_umma_n,
@@ -69,7 +99,7 @@ CUTLASS_DEVICE bool sm100_store_tmem_scores_to_global(float* scores, const uint3
         for (uint32_t row_idx = 0; row_idx < kNumTmemFragmentRows; ++ row_idx) {
             auto score = __uint_as_float(values[row_idx]);
             if constexpr (kScoreOnStore)
-                score = sqrt_softplus(score);
+                score = apply_scoring<kScoringType>(score);
             scores_are_finite = scores_are_finite and isfinite(score);
             row_base_ptr[row_idx * kScoreTokenStride] = score;
         }

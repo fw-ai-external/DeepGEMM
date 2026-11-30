@@ -51,8 +51,9 @@ def make_inputs(num_tokens: int, hidden: int, seed: int):
         inputs['comb_res_mix'] /= inputs['comb_res_mix'].sum(-1, keepdim=True)
         inputs['comb_res_mix'] /= inputs['comb_res_mix'].sum(-2, keepdim=True)
     duplicates = tuple(i for i in (63, 64, 511, 512, num_tokens - 1) if 0 < i < num_tokens)
-    for name in ('x', 'residual', 'post_mix', 'comb_res_mix', 'shifted_prev_mix'):
-        inputs[name][list(set(duplicates))] = inputs[name][0].clone()
+    if duplicates:
+        for name in ('x', 'residual', 'post_mix', 'comb_res_mix', 'shifted_prev_mix'):
+            inputs[name][list(set(duplicates))] = inputs[name][0].clone()
     return inputs, duplicates
 
 
@@ -60,7 +61,8 @@ def make_outputs(inputs, sf_layout: str, shared_sf_block_m: int = 224):
     num_tokens, hidden = inputs['x'].shape
     outputs = dict(
         new_residual=torch.empty_like(inputs['residual']),
-        new_prev_mix=torch.empty_like(inputs['shifted_prev_mix']),
+        new_prev_mix=(torch.empty_like(inputs['shifted_prev_mix'])
+                      if inputs['shifted_prev_mix'] is not None else None),
         new_post_mix=torch.empty_like(inputs['post_mix']),
         new_comb_res_mix=torch.empty_like(inputs['comb_res_mix']),
         y_bf16=torch.empty_like(inputs['x']),
@@ -137,7 +139,7 @@ def mhc_reference(
     num_sinkhorn_iters: int,
     rmsnorm_eps: float,
     rmsnorm_scale: float,
-    shifted_prev_mix: torch.Tensor,
+    shifted_prev_mix: torch.Tensor | None,
     sf_layout: str = 'bf16',
     shared_sf_block_m: int = 0,
 ) -> dict[str, torch.Tensor]:
@@ -145,7 +147,8 @@ def mhc_reference(
     new_residual += torch.einsum(
         'tij,tih->tjh', comb_res_mix, residual.float())
     new_residual = new_residual.bfloat16()
-    norm_input = (new_residual.float() * shifted_prev_mix).sum(dim=1).bfloat16()
+    norm_input = None if shifted_prev_mix is None else (
+        new_residual.float() * shifted_prev_mix).sum(dim=1).bfloat16()
 
     old_allow_tf32 = torch.backends.cuda.matmul.allow_tf32
     torch.backends.cuda.matmul.allow_tf32 = False
@@ -171,6 +174,8 @@ def mhc_reference(
         num_sinkhorn_iters,
         sinkhorn_eps,
     )
+    if norm_input is None:
+        norm_input = (new_residual.float() * new_prev_mix).sum(dim=1).bfloat16()
     norm_input_float = norm_input.float()
     y_bf16 = (
         norm_input_float
@@ -179,7 +184,7 @@ def mhc_reference(
     ).bfloat16()
     result = {
         'new_residual': new_residual,
-        'new_prev_mix': new_prev_mix,
+        'new_prev_mix': new_prev_mix if shifted_prev_mix is not None else None,
         'new_post_mix': new_post_mix,
         'new_comb_res_mix': new_comb_res_mix,
         'y_bf16': y_bf16,
@@ -207,7 +212,7 @@ def mhc_reference(
 def logical_outputs(result, shared_sf_block_m=None):
     names = ('new_residual', 'new_prev_mix', 'new_post_mix', 'new_comb_res_mix', 'y_bf16')
     names += tuple(name for name in ('y_fp8', 'y_gemm_sf', 'y_routed_sf') if name in result)
-    values = {name: result[name] for name in names}
+    values = {name: result[name] for name in names if result[name] is not None}
     if 'y_shared_sf_storage' in result:
         y_bf16 = result['y_bf16']
         rows = extra_sf_rows(y_bf16, result.get('shared_sf_block_m', shared_sf_block_m))
@@ -342,6 +347,58 @@ def test_mega_mhc_api_contract() -> None:
 
 @test_filter(lambda: get_arch_major() == 10)
 @torch.no_grad()
+def test_mega_mhc_normal() -> None:
+    assert deep_gemm.mega_mhc_supports_graph_replay is True
+    stream = torch.cuda.Stream()
+    for tokens, hidden, layout in ((0, 6144, 'bf16'), (1, 6144, 'bf16'),
+                                   (65, 6144, 'col'), (129, 5120, 'extra')):
+        inputs, _ = make_inputs(tokens, hidden, 2028)
+        inputs['shifted_prev_mix'] = None
+        outputs = make_outputs(inputs, layout)
+        try:
+            run_mega_mhc(inputs, outputs, new_prev_mix=torch.empty_like(inputs['post_mix']))
+        except RuntimeError as error:
+            assert 'new_prev_mix.has_value()' in str(error)
+        else:
+            raise AssertionError('Normal mHC accepted a mismatched prev-mix pair')
+        run_mega_mhc(inputs, outputs)
+        if tokens == 0:
+            continue
+        reference = mhc_reference(**inputs, sf_layout=layout,
+                                  shared_sf_block_m=outputs.get('shared_sf_block_m', 0))
+        check_correctness(logical_outputs(outputs), logical_outputs(reference), ('normal', tokens, layout))
+
+        x_versions = (inputs['x'].clone(), -inputs['x'])
+        expected = []
+        for x in x_versions:
+            inputs['x'].copy_(x)
+            run_mega_mhc(inputs, outputs)
+            expected.append({name: tensor.clone() for name, tensor in logical_outputs(outputs).items()})
+        if layout != 'bf16':
+            run_mega_mhc(inputs, outputs, y_bf16=None)
+            for name in expected[-1]:
+                if name.startswith('y_') and name != 'y_bf16':
+                    assert_bitwise_equal(logical_outputs(outputs)[name], expected[-1][name], name)
+
+        stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(stream):
+            run_mega_mhc(inputs, outputs)
+        stream.synchronize()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=stream):
+            run_mega_mhc(inputs, outputs)
+        for replay_idx in range(8):
+            version = replay_idx % 2
+            with torch.cuda.stream(stream):
+                inputs['x'].copy_(x_versions[version])
+                graph.replay()
+            stream.synchronize()
+            for name, tensor in logical_outputs(outputs).items():
+                assert_bitwise_equal(tensor, expected[version][name], f'Normal replay {replay_idx}: {name}')
+
+
+@test_filter(lambda: get_arch_major() == 10)
+@torch.no_grad()
 def test_mega_mhc() -> None:
     print('Testing Mega shifted mHC:')
     for case_idx, (sf_layout, num_tokens, hidden) in enumerate(enumerate_cases()):
@@ -386,4 +443,5 @@ if __name__ == '__main__':
     print(f' > {deep_gemm.__path__}\n')
 
     test_mega_mhc_api_contract()
+    test_mega_mhc_normal()
     test_mega_mhc()

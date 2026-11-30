@@ -3,20 +3,29 @@
 #include "../utils/compatibility.hpp"
 
 #include "../jit_kernels/impls/sm100_mega_mhc_inference.hpp"
+#include "../jit_kernels/impls/sm100_mega_mhc_normal.hpp"
 #include "../utils/layout.hpp"
 
 namespace deep_gemm::mega_mhc {
 
 namespace mhc_layout = layout::mega_mhc;
 
+// The public validation is shared; each backend still owns its workspace ABI.
+static_assert(mhc_layout::kNumRoutes == layout::mega_mhc_normal::kNumRoutes);
+static_assert(mhc_layout::kNumHCOutputs == layout::mega_mhc_normal::kNumHCOutputs);
+static_assert(mhc_layout::kNumMaxTokens == layout::mega_mhc_normal::kNumMaxTokens);
+static_assert(mhc_layout::kHiddenPerSFWord == layout::mega_mhc_normal::kHiddenPerSFWord);
+static_assert(mhc_layout::BLOCK_K * mhc_layout::kDefaultNumSplits ==
+              layout::mega_mhc_normal::BLOCK_K * layout::mega_mhc_normal::kDefaultNumSplits);
+
 /**
- * Execute shifted mHC, generate the next mixes, and apply RMSNorm
+ * Execute shifted or normal mHC, generate the next mixes, and apply RMSNorm
  * with optional FP8 E4M3 casting.
  *
  * Args:
  *     x                              [T,H]                             BF16
  *     residual                       [T,hc_mult,H]                     BF16
- *     shifted_prev_mix               [T,hc_mult,1]                     FP32
+ *     shifted_prev_mix               [T,hc_mult,1] FP32 | None
  *     post_mix                       [T,hc_mult,1]                     FP32
  *     comb_res_mix                   [T,hc_mult,hc_mult]               FP32
  *     fn                             [hc_mult*(hc_mult+2),hc_mult*H]   FP32
@@ -32,7 +41,7 @@ namespace mhc_layout = layout::mega_mhc;
  *     rmsnorm_eps                    float
  *     rmsnorm_scale                  float
  *     new_residual                   [T,hc_mult,H]                     BF16
- *     new_prev_mix                   [T,hc_mult,1]                     FP32
+ *     new_prev_mix                   [T,hc_mult,1] FP32 | None
  *     new_post_mix                   [T,hc_mult,1]                     FP32
  *     new_comb_res_mix               [T,hc_mult,hc_mult]               FP32
  *     y_bf16                         [T,H] BF16 | None
@@ -46,8 +55,9 @@ namespace mhc_layout = layout::mega_mhc;
  *     None
  *
  * Notes:
+ *     The two prev-mix arguments must both be tensors (Shifted) or both None (Normal).
  *     Split-K is selected per invocation: 16 with deterministic algorithms;
- *     otherwise a wave estimate sets the split budget.
+ *     otherwise each backend uses its own split heuristic.
  *     FP8 gran_k is 32, with four UE8M0 scaling factors packed into each int32.
  *     y_bf16 and y_fp8 are independent optional outputs; at least one is required.
  *     With y_fp8, supply exactly either y_gemm_sf alone, or y_routed_sf and
@@ -56,13 +66,13 @@ namespace mhc_layout = layout::mega_mhc;
  *     shared-expert layout and requires shared_sf_block_m > 0.
  *     Split barriers are allocated per stream and must be initialized before
  *     CUDA Graph capture; calls sharing them, including replays of graphs
- *     captured on that stream, must execute in order. The kernel uses the full
- *     SM count and a cooperative launch to guarantee grid-wide progress.
+ *     captured on that stream, must execute in order. Both backends use
+ *     cooperative launches; Shifted also requires the full SM count.
  */
 static void mega_mhc(
     const torch::Tensor& x,
     const torch::Tensor& residual,
-    const torch::Tensor& shifted_prev_mix,
+    const std::optional<torch::Tensor>& shifted_prev_mix,
     const torch::Tensor& post_mix,
     const torch::Tensor& comb_res_mix,
     const torch::Tensor& fn,
@@ -78,7 +88,7 @@ static void mega_mhc(
     const float& rmsnorm_eps,
     const float& rmsnorm_scale,
     const torch::Tensor& new_residual,
-    const torch::Tensor& new_prev_mix,
+    const std::optional<torch::Tensor>& new_prev_mix,
     const torch::Tensor& new_post_mix,
     const torch::Tensor& new_comb_res_mix,
     const std::optional<torch::Tensor>& y_bf16,
@@ -88,6 +98,8 @@ static void mega_mhc(
     const std::optional<torch::Tensor>& y_shared_sf,
     const int& shared_sf_block_m
 ) {
+    const bool is_shifted = shifted_prev_mix.has_value();
+    DG_HOST_ASSERT(is_shifted == new_prev_mix.has_value());
     // FP8 uses either GEMM SF or routed and shared SF together.
     DG_HOST_ASSERT(y_routed_sf.has_value() == y_shared_sf.has_value());
     DG_HOST_ASSERT(not (y_gemm_sf.has_value() and y_routed_sf.has_value()));
@@ -124,9 +136,11 @@ static void mega_mhc(
     DG_HOST_ASSERT(new_post_mix.sizes() == post_mix.sizes());
     DG_HOST_ASSERT(new_comb_res_mix.sizes() == comb_res_mix.sizes());
 
-    const auto [prev_tokens, prev_num_routes, prev_width] = get_shape<3>(shifted_prev_mix);
-    DG_HOST_ASSERT(prev_tokens == num_tokens and prev_num_routes == num_routes and prev_width == 1);
-    DG_HOST_ASSERT(new_prev_mix.sizes() == shifted_prev_mix.sizes());
+    if (is_shifted) {
+        const auto [prev_tokens, prev_num_routes, prev_width] = get_shape<3>(*shifted_prev_mix);
+        DG_HOST_ASSERT(prev_tokens == num_tokens and prev_num_routes == num_routes and prev_width == 1);
+        DG_HOST_ASSERT(new_prev_mix->sizes() == shifted_prev_mix->sizes());
+    }
 
     const auto device = x.device();
     const auto check_dense = [&](const torch::Tensor& tensor, const torch::ScalarType& dtype) {
@@ -146,8 +160,10 @@ static void mega_mhc(
     check_dense(new_residual, torch::kBFloat16);
     check_dense(new_post_mix, torch::kFloat);
     check_dense(new_comb_res_mix, torch::kFloat);
-    check_dense(shifted_prev_mix, torch::kFloat);
-    check_dense(new_prev_mix, torch::kFloat);
+    if (is_shifted) {
+        check_dense(*shifted_prev_mix, torch::kFloat);
+        check_dense(*new_prev_mix, torch::kFloat);
+    }
 
     const auto check_norm_output = [&](const torch::Tensor& tensor, const torch::ScalarType& dtype) {
         const auto [output_tokens, output_hidden] = get_shape<2>(tensor);
@@ -190,9 +206,21 @@ static void mega_mhc(
     }
 
     DG_HOST_ASSERT(jit->device.get_arch_major() == 10);
-    // Keep the full-SM grid; cooperative launch guarantees progress for the split barriers
-    DG_HOST_ASSERT(runtime->get_num_sms() == jit->device.get_num_sms());
     const auto num_sms = runtime->get_num_sms();
+    // GEMM and routed SF differ only in strides and share one primary writer.
+    const auto& y_primary_sf = y_routed_sf.has_value() ? y_routed_sf : y_gemm_sf;
+    if (not is_shifted) {
+        mega_mhc_normal::sm100_mega_mhc_normal(
+            x, residual, post_mix, comb_res_mix, fn, mix_scales, mix_bases,
+            hc_norm_eps, hc_pre_eps, hc_post_scale, sinkhorn_eps, num_sinkhorn_iters,
+            rmsnorm_weight, rmsnorm_eps, new_residual, new_post_mix, new_comb_res_mix,
+            y_bf16, y_fp8, y_primary_sf, y_shared_sf,
+            shared_sf_block_m, rmsnorm_scale, num_tokens, hidden, num_sms);
+        return;
+    }
+
+    // Keep the upstream Shifted full-SM grid and zero-based counter protocol.
+    DG_HOST_ASSERT(num_sms == jit->device.get_num_sms());
     const auto num_m_blocks = mhc_layout::Workspace<>::get_num_m_blocks(static_cast<uint32_t>(num_tokens));
     const auto num_splits = get_num_splits(num_m_blocks, static_cast<uint32_t>(hidden), static_cast<uint32_t>(num_sms));
     const auto num_mhc_scratch_bytes = mhc_layout::Workspace<>::get_num_scratch_bytes(num_m_blocks, num_splits);
@@ -208,15 +236,12 @@ static void mega_mhc(
                                                      view(torch::kBFloat16).view({num_tokens, hidden})
                                                    : y_bf16.value();
 
-    // GEMM and routed SF differ only in strides and share one primary writer.
-    const auto& y_primary_sf = y_routed_sf.has_value() ? y_routed_sf : y_gemm_sf;
-
     sm100_mega_mhc(
-        x, residual, post_mix, comb_res_mix, shifted_prev_mix,
+        x, residual, post_mix, comb_res_mix, *shifted_prev_mix,
         fn, mix_scales, mix_bases,
         hc_norm_eps, hc_pre_eps, hc_post_scale, sinkhorn_eps, num_sinkhorn_iters,
         rmsnorm_weight, rmsnorm_eps,
-        new_residual, new_prev_mix, new_post_mix, new_comb_res_mix,
+        new_residual, *new_prev_mix, new_post_mix, new_comb_res_mix,
         y_bf16_storage, y_bf16.has_value(), scratch, split_barriers,
         y_fp8, y_primary_sf, y_shared_sf,
         shared_sf_block_m, rmsnorm_scale, num_tokens, hidden, num_splits, num_sms);
