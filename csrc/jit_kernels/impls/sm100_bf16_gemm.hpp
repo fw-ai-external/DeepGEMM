@@ -58,6 +58,10 @@ public:
     };
 
     static void compile_and_launch(const std::string& tag, const Args& args) {
+        // The training wgrad path builds PipelineConfig manually and already
+        // budgets shared memory for two store stages; zero means unspecified.
+        const int configured_store_stages = args.gemm_config.pipeline_config.num_tma_store_stages;
+        const int num_tma_store_stages = configured_store_stages == 0 ? 2 : configured_store_stages;
         const auto kernel = jit->compile(tag, std::format(R"(
 #include <deep_gemm/impls/sm100_bf16_gemm.cuh>
 
@@ -76,10 +80,8 @@ static void __instantiate_kernel() {{
         {},
         {},
         {}, {},
-        {}, {}, {},
-        {},
-        {},
-        {}, {}, {}, {}, {}
+        {}, {}, {}, {},
+        {}, {}, {}, {}, {}, {}, {}
     >);
 }};
 )",
@@ -100,10 +102,9 @@ static void __instantiate_kernel() {{
         to_string(args.gemm_desc.gemm_type), args.gemm_desc.with_accumulation,
         to_string(args.gemm_desc.cd_dtype),
         args.epilogue_class->get_epilogue_operator_type(),
-        args.gemm_desc.tc_util,
-        args.combine_num_ranks, args.fuse_combine,
+        args.gemm_desc.tc_util, args.combine_num_ranks, args.fuse_combine,
         get_bf16_gemm_combine_order_mode_name(args.combine_order_mode),
-        args.combine_num_extra_threads, args.mask_grouped_k_tail), args.epilogue_class->compiler_options());
+        args.combine_num_extra_threads, args.mask_grouped_k_tail, num_tma_store_stages), args.epilogue_class->compiler_options());
 
         // Launch
         jit->launch(

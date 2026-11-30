@@ -516,6 +516,42 @@ static torch::Tensor fp8_fp4_paged_mqa_logits(const std::tuple<torch::Tensor, st
 }
 
 
+// Upstream (#525) dense-prefill entry point: a positive `max_seqlen_k`, the architecture's fixed logits dtype
+// (BF16 on SM100, FP32 on SM90), compressed output and no cleaning. `False` keeps the fork's default contract
+// (clean, dense, FP32), so this single entry point serves both ABIs.
+static torch::Tensor fp8_fp4_mqa_logits_upstream(const std::tuple<torch::Tensor, std::optional<torch::Tensor>>& q,
+                                                 const std::tuple<torch::Tensor, torch::Tensor>& kv,
+                                                 const torch::Tensor& weights,
+                                                 const torch::Tensor& cu_seq_len_k_start,
+                                                 const torch::Tensor& cu_seq_len_k_end,
+                                                 const int& max_seqlen_k,
+                                                 const std::optional<torch::Tensor>& schedule_meta = std::nullopt) {
+    const auto out_dtype = jit->device.get_arch_major() == 10 ? torch::kBFloat16 : torch::kFloat32;
+    return fp8_fp4_mqa_logits(q, kv, weights, cu_seq_len_k_start, cu_seq_len_k_end,
+                              false, max_seqlen_k, out_dtype, schedule_meta);
+}
+
+// Positional form shared by both dense-prefill ABIs: a Python `bool` is the fork's `clean_logits` (dense, cleaned
+// and FP32 unless the keyword form below says otherwise), an integer is #525's `max_seqlen_k` (compressed, the
+// architecture's dtype). Python bools are `int` subclasses, so the two shapes have to be told apart by type.
+static torch::Tensor fp8_fp4_mqa_logits_shape(const std::tuple<torch::Tensor, std::optional<torch::Tensor>>& q,
+                                              const std::tuple<torch::Tensor, torch::Tensor>& kv,
+                                              const torch::Tensor& weights,
+                                              const torch::Tensor& cu_seq_len_k_start,
+                                              const torch::Tensor& cu_seq_len_k_end,
+                                              const pybind11::object& clean_logits_or_max_seqlen_k,
+                                              const std::optional<torch::Tensor>& schedule_meta = std::nullopt) {
+    if (PyBool_Check(clean_logits_or_max_seqlen_k.ptr()))
+        return fp8_fp4_mqa_logits(q, kv, weights, cu_seq_len_k_start, cu_seq_len_k_end,
+                                  pybind11::cast<bool>(clean_logits_or_max_seqlen_k), 0, torch::kFloat32,
+                                  schedule_meta);
+    // Throws a `TypeError` for anything that is not an integer
+    const auto max_seqlen_k = pybind11::cast<int>(clean_logits_or_max_seqlen_k);
+    DG_HOST_ASSERT(max_seqlen_k > 0);
+    return fp8_fp4_mqa_logits_upstream(q, kv, weights, cu_seq_len_k_start, cu_seq_len_k_end, max_seqlen_k,
+                                       schedule_meta);
+}
+
 // Legacy API wrappers
 static torch::Tensor fp8_mqa_logits(const torch::Tensor& q,
                                     const std::tuple<torch::Tensor, torch::Tensor>& kv,
@@ -543,6 +579,14 @@ static torch::Tensor fp8_paged_mqa_logits(const torch::Tensor& q,
                                     max_context_len, clean_logits, torch::kFloat, indices);
 }
 static void register_apis(pybind11::module_& m) {
+    // #525 shape first: it owns `max_seqlen_k`, so an upstream call (`max_seqlen_k=...`, no `clean_logits`)
+    // reaches the compressed contract, while a fork call that spells out `clean_logits` / `logits_dtype` or
+    // nothing at all keeps the fork contract from the overload below.
+    m.def("fp8_fp4_mqa_logits", &fp8_fp4_mqa_logits_shape,
+          py::arg("q"), py::arg("kv"), py::arg("weights"),
+          py::arg("cu_seq_len_k_start"), py::arg("cu_seq_len_k_end"),
+          py::arg("max_seqlen_k"),
+          py::arg("schedule_meta") = std::nullopt);
     m.def("fp8_fp4_mqa_logits", &fp8_fp4_mqa_logits,
           py::arg("q"), py::arg("kv"), py::arg("weights"),
           py::arg("cu_seq_len_k_start"), py::arg("cu_seq_len_k_end"),

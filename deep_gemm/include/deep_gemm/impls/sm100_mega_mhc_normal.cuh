@@ -10,34 +10,32 @@
 #include <deep_gemm/common/ring_pipeline.cuh>
 #include <deep_gemm/common/tma_copy.cuh>
 #include <deep_gemm/common/utils.cuh>
-#include <deep_gemm/layout/mega_mhc.cuh>
+#include <deep_gemm/layout/mega_mhc_normal.cuh>
 #include <deep_gemm/mma/sm100.cuh>
 #include <deep_gemm/ptx/ld_st.cuh>
+#include <deep_gemm/ptx/math.cuh>
 #include <deep_gemm/ptx/tma.cuh>
 #include <deep_gemm/ptx/tcgen05.cuh>
 #include <deep_gemm/ptx/utils.cuh>
-#include <deep_gemm/scheduler/mega_mhc.cuh>
-#include <deep_gemm/epilogue/sm100_mega_mhc.cuh>
+#include <deep_gemm/scheduler/mega_mhc_normal.cuh>
+#include <deep_gemm/epilogue/sm100_mega_mhc_normal.cuh>
 
-namespace deep_gemm {
+// Serving c2e49f5 kernel, retained for the Normal specialization only.
+namespace deep_gemm::mega_mhc_normal {
 
-using namespace layout::mega_mhc;
-
-namespace mega_mhc {
+using namespace layout::mega_mhc_normal;
 
 // A task is one (m-block, K-split) pair, subdivided into BLOCK_K blocks.
 // UMMA_K is the per-route hidden width of one TF32 UMMA instruction.
 constexpr uint32_t UMMA_K = 32 / sizeof(float);
 constexpr uint32_t kNumTokenRowsPerLane = 2;
 
-} // namespace mega_mhc
-
 // Persistent mHC with static grid-stride roles and TMA-native layouts.
 // Norm receives one arrival only after Shifted X1 stores and statistics are committed.
 template <uint32_t kHidden, uint32_t kNumSplits, uint32_t kNumSMs,
-          bool kIsShifted, bool kStoreBF16, bool kStoreFP8, uint32_t SF_BLOCK_M>
+          bool kStoreBF16, bool kStoreFP8, uint32_t SF_BLOCK_M>
 CUTLASS_GLOBAL void __launch_bounds__(kNumThreads, 1)
-    sm100_mega_mhc_impl(const __grid_constant__ cute::TmaDescriptor tensor_map_residual,
+    sm100_mega_mhc_normal_impl(const __grid_constant__ cute::TmaDescriptor tensor_map_residual,
                         const __grid_constant__ cute::TmaDescriptor tensor_map_x,
                         const __grid_constant__ cute::TmaDescriptor tensor_map_fn,
                         const __grid_constant__ cute::TmaDescriptor tensor_map_post_mix,
@@ -50,7 +48,7 @@ CUTLASS_GLOBAL void __launch_bounds__(kNumThreads, 1)
                         void* gmem_scratch,
                         uint64_t* gmem_split_barriers) {
 #if (defined(__CUDA_ARCH__) and (__CUDA_ARCH__ >= 1000)) or defined(__CLION_IDE__)
-    using namespace mega_mhc;
+    constexpr bool kIsShifted = false;
     using Allocator = cute::TMEM::Allocator1Sm;
     // Each Post worker occupies exactly one WG; the role dispatch hardwires two of them.
     constexpr uint32_t kNumPostWGs = 2;
@@ -170,12 +168,12 @@ CUTLASS_GLOBAL void __launch_bounds__(kNumThreads, 1)
     cudaGridDependencySynchronize();
     if (warp_idx == kFirstPostWGIdx * kNumWarpsPerWG + 1 and cute::elect_one_sync()) {
         for (uint32_t m_block_idx = blockIdx.x; m_block_idx < num_m_blocks; m_block_idx += kNumSMs)
-            sched::mega_mhc::Mix::init(gmem_split_barriers, m_block_idx);
+            sched::mega_mhc_normal::Mix::init(gmem_split_barriers, m_block_idx);
     }
     if constexpr (kIsShifted) {
         if (warp_idx == kFirstPostWGIdx * kNumWarpsPerWG and cute::elect_one_sync()) {
             for (uint32_t m_block_idx = blockIdx.x; m_block_idx < num_m_blocks; m_block_idx += kNumSMs)
-                sched::mega_mhc::Norm::init(gmem_split_barriers, m_block_idx);
+                sched::mega_mhc_normal::Norm::init(gmem_split_barriers, m_block_idx);
         }
     }
 
@@ -320,7 +318,7 @@ CUTLASS_GLOBAL void __launch_bounds__(kNumThreads, 1)
                 const uint32_t num_task_k_blocks = get_num_task_k_blocks(split_idx);
                 const uint32_t m_block_idx = task_idx / kNumSplits;
                 if constexpr (kIsShifted)
-                    sched::mega_mhc::Norm::wait_init<kNumSplits>(gmem_split_barriers, m_block_idx);
+                    sched::mega_mhc_normal::Norm::wait_init<kNumSplits>(gmem_split_barriers, m_block_idx);
                 uint32_t next_coeff_stage_idx = 0;
 
                 #pragma unroll 1
@@ -376,7 +374,7 @@ CUTLASS_GLOBAL void __launch_bounds__(kNumThreads, 1)
                     __syncwarp();
                     if (cute::elect_one_sync()) {
                         smem.empty_stats_barrier.arrive();
-                        sched::mega_mhc::Norm::arrive<kNumSplits>(gmem_split_barriers, m_block_idx);
+                        sched::mega_mhc_normal::Norm::arrive<kNumSplits>(gmem_split_barriers, m_block_idx);
                     }
                 } else if (cute::elect_one_sync()) {
                     smem.mix_arrival_barrier.arrive();
@@ -580,7 +578,7 @@ CUTLASS_GLOBAL void __launch_bounds__(kNumThreads, 1)
         for (uint32_t task_idx = blockIdx.x, task_phase = 0; task_idx < num_tasks; task_idx += kNumSMs, task_phase ^= 1u) {
             const uint32_t m_block_idx = task_idx / kNumSplits;
             if (warp_idx_in_wg == 0)
-                sched::mega_mhc::Mix::wait_init<kNumSplits>(gmem_split_barriers, m_block_idx);
+                sched::mega_mhc_normal::Mix::wait_init<kNumSplits>(gmem_split_barriers, m_block_idx);
 
             const uint32_t token_indices[kNumTokenRowsPerLane] = {m_block_idx * BLOCK_M + row_indices[0],
                                                                   m_block_idx * BLOCK_M + row_indices[1]};
@@ -650,7 +648,7 @@ CUTLASS_GLOBAL void __launch_bounds__(kNumThreads, 1)
             if (warp_idx_in_wg == 0) {
                 smem.mix_arrival_barrier.wait(task_phase);
                 if (cute::elect_one_sync())
-                    sched::mega_mhc::Mix::arrive<kNumSplits>(gmem_split_barriers, m_block_idx);
+                    sched::mega_mhc_normal::Mix::arrive<kNumSplits>(gmem_split_barriers, m_block_idx);
             }
         }
     } else if (warp_idx < kNormWGIdx * kNumWarpsPerWG) {
@@ -660,7 +658,7 @@ CUTLASS_GLOBAL void __launch_bounds__(kNumThreads, 1)
             const uint32_t warp_idx_in_mix_wg = warp_idx - kMixWGIdx * kNumWarpsPerWG;
             for (uint32_t token_idx = blockIdx.x * kNumWarpsPerWG + warp_idx_in_mix_wg;
                  token_idx < norm_args.num_tokens; token_idx += kNumSMs * kNumWarpsPerWG)
-                epilogue::mega_mhc::run_mix_task<kHidden, true>(
+                epilogue::mega_mhc_normal::run_mix_task<kHidden, true>(
                     workspace, gmem_split_barriers, mix_args, token_idx, lane_idx);
         }
     }
@@ -676,7 +674,7 @@ CUTLASS_GLOBAL void __launch_bounds__(kNumThreads, 1)
         cutlass::arch::NamedBarrier::sync(128, 1 + wg_idx_in_cta);
         cutlass::arch::warpgroup_reg_alloc<kNumNormalRegisters>();
 
-        epilogue::mega_mhc::run_normal_worker<kHidden, kNumSMs, kStoreBF16, kStoreFP8, SF_BLOCK_M>(
+        epilogue::mega_mhc_normal::run_normal_worker<kHidden, kNumSMs, kStoreBF16, kStoreFP8, SF_BLOCK_M>(
             smem, workspace, wg_idx_in_cta, warp_idx % kNumWarpsPerWG, lane_idx,
             gmem_split_barriers, mix_args, norm_args);
         cutlass::arch::warpgroup_reg_dealloc<kNumControlRegisters>();
@@ -684,7 +682,7 @@ CUTLASS_GLOBAL void __launch_bounds__(kNumThreads, 1)
         // WG5 starts immediately; retired Post workers join the same Norm task queue.
         const uint32_t wg_idx = warp_idx / kNumWarpsPerWG;
         if ((wg_idx >= kFirstPostWGIdx and wg_idx < kWorkspaceEpilogueWGIdx) or wg_idx == kNormWGIdx) {
-            epilogue::mega_mhc::run_shifted_norm_worker<kHidden, kNumSMs, kNumShiftedNormRegisters,
+            epilogue::mega_mhc_normal::run_shifted_norm_worker<kHidden, kNumSMs, kNumShiftedNormRegisters,
                                                         kStoreBF16, kStoreFP8, SF_BLOCK_M>(
                 smem, workspace, gmem_split_barriers, norm_args, lane_idx);
         }
@@ -694,14 +692,11 @@ CUTLASS_GLOBAL void __launch_bounds__(kNumThreads, 1)
     __syncthreads();
     if (warp_idx == 3)
         Allocator().free(tmem_base, kNumTmemCols);
-    // Every barrier use of this CTA is complete; the last CTA advances the epoch.
-    if (threadIdx.x == 0)
-        sched::mega_mhc::Epoch::retire(gmem_split_barriers, gridDim.x);
 #else
     if (blockIdx.x == 0 and threadIdx.x == 0)
         DG_DEVICE_ASSERT(false and "This kernel only supports sm_100f");
 #endif
 }
 
-} // namespace deep_gemm
+} // namespace deep_gemm::mega_mhc_normal
 #pragma clang diagnostic pop

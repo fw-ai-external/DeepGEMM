@@ -4,13 +4,13 @@
 #include <cutlass/arch/reg_reconfig.h>
 
 #include <deep_gemm/common/math.cuh>
-#include <deep_gemm/layout/mega_mhc.cuh>
+#include <deep_gemm/layout/mega_mhc_normal.cuh>
 #include <deep_gemm/ptx/ld_st.cuh>
-#include <deep_gemm/scheduler/mega_mhc.cuh>
+#include <deep_gemm/scheduler/mega_mhc_normal.cuh>
 
-namespace deep_gemm::epilogue::mega_mhc {
+namespace deep_gemm::epilogue::mega_mhc_normal {
 
-using namespace layout::mega_mhc;
+using namespace layout::mega_mhc_normal;
 
 // Reduce one token's split partials and produce its Mix coefficients.
 template <uint32_t kHidden, bool kIsShifted, uint32_t kNumSplits>
@@ -19,7 +19,7 @@ CUTLASS_DEVICE float run_mix_task(const Workspace<kNumSplits>& workspace, uint64
                                   const uint32_t& token_idx, const uint32_t& lane_idx) {
     const uint32_t m_block_idx = token_idx / BLOCK_M;
     const uint32_t row_idx = token_idx % BLOCK_M;
-    sched::mega_mhc::Mix::wait<kNumSplits>(gmem_split_barriers, m_block_idx);
+    sched::mega_mhc_normal::Mix::wait<kNumSplits>(gmem_split_barriers, m_block_idx);
 
     // Reduce HC norm statistics and GEMM outputs across the split tasks.
     const bool is_hc_output_lane = lane_idx < kNumHCOutputs;
@@ -303,7 +303,7 @@ CUTLASS_DEVICE void run_shifted_norm_task(const Workspace<kNumSplits>& workspace
     const bool has_second_token = m_idx + 1 < norm_args.num_tokens;
     uint2 shared_sf_row_indices = {};
 
-    sched::mega_mhc::Norm::wait<kNumSplits>(gmem_split_barriers, m_block_idx);
+    sched::mega_mhc_normal::Norm::wait<kNumSplits>(gmem_split_barriers, m_block_idx);
     const auto load_pack = [&](const uint64_t output_offset, const uint32_t hidden_idx) {
         return ShiftedNormPack{
             {ptx::ld_evict_first(reinterpret_cast<const uint4*>(norm_args.y_bf16 + output_offset)),
@@ -425,4 +425,4 @@ CUTLASS_DEVICE void run_shifted_norm_worker(SharedStorage& smem, const Workspace
     }
 }
 
-} // namespace deep_gemm::epilogue::mega_mhc
+} // namespace deep_gemm::epilogue::mega_mhc_normal

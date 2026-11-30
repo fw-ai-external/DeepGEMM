@@ -16,6 +16,7 @@
 #include "../../runtime/runtime.hpp"
 #include "../../utils/exception.hpp"
 #include "../../utils/math.hpp"
+#include <deep_gemm/scheduler/mega_moe.cuh>
 #include "sm100.hpp"
 
 namespace deep_gemm {
