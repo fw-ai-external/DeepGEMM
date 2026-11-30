@@ -516,21 +516,6 @@ static torch::Tensor fp8_fp4_paged_mqa_logits(const std::tuple<torch::Tensor, st
 }
 
 
-// Upstream (#525) dense-prefill entry point: a positive `max_seqlen_k`, the architecture's fixed logits dtype
-// (BF16 on SM100, FP32 on SM90), compressed output and no cleaning. `False` keeps the fork's default contract
-// (clean, dense, FP32), so this single entry point serves both ABIs.
-static torch::Tensor fp8_fp4_mqa_logits_upstream(const std::tuple<torch::Tensor, std::optional<torch::Tensor>>& q,
-                                                 const std::tuple<torch::Tensor, torch::Tensor>& kv,
-                                                 const torch::Tensor& weights,
-                                                 const torch::Tensor& cu_seq_len_k_start,
-                                                 const torch::Tensor& cu_seq_len_k_end,
-                                                 const int& max_seqlen_k,
-                                                 const std::optional<torch::Tensor>& schedule_meta = std::nullopt) {
-    const auto out_dtype = jit->device.get_arch_major() == 10 ? torch::kBFloat16 : torch::kFloat32;
-    return fp8_fp4_mqa_logits(q, kv, weights, cu_seq_len_k_start, cu_seq_len_k_end,
-                              false, max_seqlen_k, out_dtype, schedule_meta);
-}
-
 // Positional form shared by both dense-prefill ABIs: a Python `bool` is the fork's `clean_logits` (dense, cleaned
 // and FP32 unless the keyword form below says otherwise), a positive integer is #525's `max_seqlen_k` (compressed,
 // the architecture's dtype), and integer zero is the fork's dense default (`clean_logits=True`, FP32). Python
@@ -555,8 +540,9 @@ static torch::Tensor fp8_fp4_mqa_logits_shape(const std::tuple<torch::Tensor, st
     if (max_seqlen_k == 0)
         return fp8_fp4_mqa_logits(q, kv, weights, cu_seq_len_k_start, cu_seq_len_k_end,
                                   true, 0, torch::kFloat32, schedule_meta);
-    return fp8_fp4_mqa_logits_upstream(q, kv, weights, cu_seq_len_k_start, cu_seq_len_k_end, max_seqlen_k,
-                                       schedule_meta);
+    const auto out_dtype = jit->device.get_arch_major() == 10 ? torch::kBFloat16 : torch::kFloat32;
+    return fp8_fp4_mqa_logits(q, kv, weights, cu_seq_len_k_start, cu_seq_len_k_end,
+                             false, max_seqlen_k, out_dtype, schedule_meta);
 }
 
 // Legacy API wrappers
