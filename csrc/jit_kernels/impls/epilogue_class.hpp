@@ -193,14 +193,13 @@ public:
 
 // Resolve the epilogue-related API inputs into the single epilogue class of an SM100 GEMM,
 // validated against the GEMM output: the user class, the standalone `alpha` (an API argument
-// for cuBLASLt signature parity), bias, or the FP8 `(d, sfd)` output pair; all exclusive
+// for cuBLASLt signature parity), bias selected by the caller, or the FP8 `(d, sfd)` output pair; all exclusive
 static std::shared_ptr<EpilogueClass> resolve_epilogue_class(const std::shared_ptr<EpilogueClass>& epilogue_class,
                                                              const std::optional<torch::Tensor>& c,
                                                              const torch::Tensor& d,
                                                              const std::optional<float>& alpha = std::nullopt,
-                                                             const std::optional<torch::Tensor>& sfd = std::nullopt) {
-    const bool with_bias = c.has_value() and d.dim() == 2 and c->dim() == 2 and
-                           c->size(0) == 1 and c->data_ptr() != d.data_ptr();
+                                                             const std::optional<torch::Tensor>& sfd = std::nullopt,
+                                                             const bool with_bias = false) {
     DG_HOST_ASSERT((epilogue_class != nullptr) + alpha.has_value() + sfd.has_value() + with_bias <= 1 and
                    "The epilogue class, `alpha`, the FP8 output pair and bias are exclusive");
 

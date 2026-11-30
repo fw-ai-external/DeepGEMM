@@ -24,6 +24,38 @@ from generators import (
 )
 
 
+def test_dense_single_row_c() -> None:
+    arch = get_arch_major()
+    if arch not in (9, 10):
+        return
+
+    n, k = 128, 256
+    a = torch.ones((1, k), device='cuda')
+    b = torch.ones((n, k), device='cuda')
+    b[:, 0] = 2
+    a = (a.to(torch.float8_e4m3fn), torch.ones((1, k // 128), device='cuda'))
+    b = (b.to(torch.float8_e4m3fn), torch.ones((n, k // 128), device='cuda'))
+    c = torch.ones((1, n), device='cuda')
+
+    epilogues = [({}, 1)]
+    if arch == 10:
+        epilogues.extend(((dict(epilogue=deep_gemm.epilogue.Identity()), 1),
+                          (dict(epilogue=deep_gemm.epilogue.Alpha(-0.5)), -0.5),
+                          (dict(alpha=-0.5), -0.5)))
+        # Unlike an ordinary BF16 accumulation, fused bias adds before the cast.
+        bias = c.bfloat16()
+        d = torch.full_like(bias, float('nan'))
+        deep_gemm.fp8_fp4_gemm_nt(a, b, d, c=bias, recipe=(1, 1, 128))
+        assert_check(torch.all(d == 258), 'SM100 FP8 bias must be added before rounding')
+        assert_check(torch.all(bias == 1), 'GEMM changed the bias')
+
+    for kwargs, scale in epilogues:
+        d = torch.full_like(c, float('nan'))
+        deep_gemm.fp8_fp4_gemm_nt(a, b, d, c=c, recipe=(1, 1, 128), **kwargs)
+        assert_check(torch.all(d == 257 * scale + 1), f'FP8 single-row C: {arch=}, {kwargs=}')
+        assert_check(torch.all(c == 1), 'GEMM changed the separate accumulator')
+
+
 def test_gemm() -> None:
     print('Testing GEMM:')
     use_alpha_options = (False, True) if get_arch_major() == 10 else (False,)
@@ -45,7 +77,7 @@ def test_gemm() -> None:
             for use_alpha in use_alpha_options:
                 alpha = random.uniform(-1.0, 1.0) if use_alpha else None
                 for with_bias in use_bias_options:
-                    if with_bias and accumulate:
+                    if with_bias and (accumulate or (m == 1 and use_alpha)):
                         continue
                     a, b, c, d, ref_d = generate_normal(m, n, k, major_a, major_b, accumulate, out_dtype,
                                                          kernel_type, use_ue8m0=use_ue8m0,
@@ -55,7 +87,7 @@ def test_gemm() -> None:
                         b = b if major_b.is_k_major() else (b[0].T, b[1].T)
                         assert a[0].is_contiguous() and b[0].is_contiguous()
                     epilogue_options = [dict(alpha=alpha)]
-                    if with_bias:
+                    if with_bias and m > 1:
                         epilogue_options.append(dict(epilogue=deep_gemm.epilogue.Alpha(alpha) if use_alpha else deep_gemm.epilogue.Identity()))
                         if use_alpha:
                             epilogue_options.extend((dict(alpha=1.0), dict(epilogue=deep_gemm.epilogue.Alpha(1.0))))
@@ -444,6 +476,7 @@ if __name__ == '__main__':
     print('Library path:')
     print(f' > {deep_gemm.__path__}\n')
 
+    test_dense_single_row_c()
     test_gemm()
     test_m_grouped_gemm_contiguous()
     test_m_grouped_gemm_masked()

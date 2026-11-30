@@ -76,7 +76,7 @@ Please note that operations like input transposition or FP8 casting must be hand
 
 To perform a basic non-grouped FP8 GEMM, call the `fp8_gemm_{nt, nn, tn, tt}` function. For more details, please refer to the function documentation.
 
-On SM100, dense BF16 and FP8/FP4 GEMMs accept a contiguous `[1, N]` bias through `c`: `D = A @ B.T + bias`, including when `M = 1`. Bias must match the BF16/FP32 output's dtype and device, and its memory must not overlap D. Bias cannot be combined with `alpha` (including 1), an explicit `epilogue` (including `Identity`), or FP8 output quantization. Other full `[M, N]` C inputs retain normal accumulation, including in-place `C = D` when `M = 1`.
+On SM100, dense BF16 and FP8/FP4 GEMMs accept a contiguous `[1, N]` bias through `c`: `D = A @ B.T + bias`. Bias must match the BF16/FP32 output's dtype and device, and its memory must not overlap D. Broadcast bias (`M > 1`) cannot be combined with `alpha`, an explicit `epilogue`, or FP8 output quantization. When `M = 1`, a separate `[1, N]` C defaults to fused bias on SM100, but an explicit `alpha` (including 1) or `epilogue` (including `Identity`) selects normal accumulation if the epilogue supports it. On SM90, a full `[1, N]` C is an ordinary accumulator for supported GEMMs. In-place `C = D` retains normal accumulation on both architectures.
 
 #### Grouped GEMMs (contiguous layout)
 

@@ -14,10 +14,22 @@
 
 namespace deep_gemm::gemm {
 
+static bool uses_fused_bias(const int arch_major, const std::optional<torch::Tensor>& c,
+                            const torch::Tensor& d, const std::optional<float>& alpha,
+                            const std::shared_ptr<EpilogueClass>& epilogue_class) {
+    if (arch_major != 10 or not c.has_value() or c->dim() != 2 or c->size(0) != 1 or
+        c->data_ptr() == d.data_ptr())
+        return false;
+
+    // A separate [1, N] C on SM100 is normally fused bias. When it is also a full
+    // accumulator, an explicitly selected epilogue or alpha keeps the legacy C semantics.
+    return c->sizes() != d.sizes() or (not alpha.has_value() and epilogue_class == nullptr);
+}
+
 static bool early_return(const int& m, const int &n, const int& k,
                          const torch::Tensor& d, const std::optional<torch::Tensor>& c,
                          const std::optional<torch::Tensor>& sfd = std::nullopt,
-                         const bool& allow_bias = false) {
+                         const bool with_bias = false) {
     // Do nothing if the problem is empty
     if (m == 0 or n == 0)
         return true;
@@ -48,7 +60,7 @@ static bool early_return(const int& m, const int &n, const int& k,
     }
 
     // With accumulation, do copy before GEMM (assuming the GEMM kernel does not support different C/D)
-    if (c.has_value() and not is_cd_same and not (allow_bias and c->dim() == 2 and c->size(0) == 1))
+    if (c.has_value() and not is_cd_same and not with_bias)
         d.copy_(c.value());
     return false;
 }
@@ -106,11 +118,11 @@ static void fp8_fp4_gemm_nt(const std::pair<torch::Tensor, torch::Tensor>& a,
     DG_HOST_ASSERT(m == m_ and n == n_ and k == k_);
     DG_HOST_ASSERT(d.scalar_type() == torch::kBFloat16 or d.scalar_type() == torch::kFloat);
 
-    // Early return for trivial cases
-    if (early_return(m, n, k, d, c, std::nullopt, true))
+    const bool with_bias = uses_fused_bias(arch_major, c, d, alpha, epilogue_class);
+    if (early_return(m, n, k, d, c, std::nullopt, with_bias))
         return;
 
-    const auto resolved_epilogue_class = resolve_epilogue_class(epilogue_class, c, d, alpha);
+    const auto resolved_epilogue_class = resolve_epilogue_class(epilogue_class, c, d, alpha, std::nullopt, with_bias);
 
     // Transform SFA and SFB into compute-required layout
     const auto [sfa, sfb, gran_k_a, gran_k_b] = layout::transform_sf_pair_into_required_layout(
@@ -517,11 +529,12 @@ static void bf16_gemm_nt(const torch::Tensor& a,
     DG_HOST_ASSERT(b.scalar_type() == torch::kBFloat16);
     DG_HOST_ASSERT(d.scalar_type() == torch::kBFloat16 or d.scalar_type() == torch::kFloat);
 
-    // Early return for trivial cases
-    if (early_return(m, n, k, d, c, std::nullopt, true))
+    const auto arch_major = jit->device.get_arch_major();
+    const bool with_bias = uses_fused_bias(arch_major, c, d, alpha, epilogue_class);
+    if (early_return(m, n, k, d, c, std::nullopt, with_bias))
         return;
 
-    const auto resolved_epilogue_class = resolve_epilogue_class(epilogue_class, c, d, alpha);
+    const auto resolved_epilogue_class = resolve_epilogue_class(epilogue_class, c, d, alpha, std::nullopt, with_bias);
     const auto epilogue_alpha = resolved_epilogue_class->get_alpha();
 
     // Dispatch into different implements; cuBLASLt only covers a plain store, optionally alpha-scaled
@@ -531,7 +544,6 @@ static void bf16_gemm_nt(const torch::Tensor& a,
         return;
     }
 
-    const auto arch_major = jit->device.get_arch_major();
     if (arch_major == 9) {
         DG_HOST_ASSERT(not alpha.has_value() and "BF16 GEMM alpha requires SM100");
         DG_HOST_ASSERT(epilogue_class == nullptr and "Custom epilogues require SM100");

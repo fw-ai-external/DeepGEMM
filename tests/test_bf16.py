@@ -20,6 +20,48 @@ from generators import (
 )
 
 
+def test_dense_single_row_c() -> None:
+    arch = get_arch_major()
+    if arch not in (9, 10):
+        return
+
+    n, k = 128, 256
+    a = torch.ones((1, k), device='cuda', dtype=torch.bfloat16)
+    b = torch.ones((n, k), device='cuda', dtype=torch.bfloat16)
+    b[:, 0] = 2  # Product is exactly 257 in FP32.
+    c = torch.ones((1, n), device='cuda', dtype=torch.bfloat16)
+    d = torch.full_like(c, float('nan'))
+
+    # On SM100 this must be fused: adding bias before the BF16 cast gives 258,
+    # whereas rounding the product first and then reducing into D gives 256.
+    try:
+        for deterministic in (True, False):
+            deep_gemm.use_deterministic_algorithms(deterministic)
+            d.fill_(float('nan'))
+            deep_gemm.bf16_gemm_nt(a, b, d, c=c)
+            if arch == 10:
+                assert_check(torch.all(d == 258), 'SM100 BF16 bias must be added before rounding')
+            else:
+                in_place = c.clone()
+                deep_gemm.bf16_gemm_nt(a, b, in_place, c=in_place)
+                assert_check(torch.equal(d, in_place), f'SM90 BF16 single-row C: {deterministic=}')
+            assert_check(torch.all(c == 1), 'GEMM changed the separate accumulator')
+
+            # SM90 accepts these plain epilogues through cuBLASLt only.
+            if arch == 9 and deterministic:
+                continue
+            c32 = c.float()
+            for kwargs, scale in ((dict(epilogue=deep_gemm.epilogue.Identity()), 1),
+                                  (dict(epilogue=deep_gemm.epilogue.Alpha(-0.5)), -0.5),
+                                  (dict(alpha=-0.5), -0.5)):
+                d32 = torch.full_like(c32, float('nan'))
+                deep_gemm.bf16_gemm_nt(a, b, d32, c=c32, **kwargs)
+                assert_check(torch.all(d32 == 257 * scale + 1), f'BF16 single-row C: {arch=}, {kwargs=}')
+                assert_check(torch.all(c32 == 1), 'GEMM changed the separate accumulator')
+    finally:
+        deep_gemm.use_deterministic_algorithms(False)
+
+
 def test_gemm() -> None:
     print('Testing GEMM:')
     scores = []
@@ -37,7 +79,7 @@ def test_gemm() -> None:
             for use_alpha in use_alpha_options:
                 alpha = random.uniform(-1.0, 1.0) if use_alpha else None
                 for with_bias in use_bias_options:
-                    if with_bias and accumulate:
+                    if with_bias and (accumulate or (m == 1 and use_alpha)):
                         continue
                     a, b, c, d, ref_d = generate_normal(m, n, k, major_a, major_b, accumulate, out_dtype,
                                                          kernel_type, use_bf16=True, alpha=alpha, with_bias=with_bias)
@@ -46,7 +88,7 @@ def test_gemm() -> None:
                         b = b if major_b.is_k_major() else b.T
                         assert a.is_contiguous() and b.is_contiguous()
                     epilogue_options = [dict(alpha=alpha)]
-                    if with_bias:
+                    if with_bias and m > 1:
                         epilogue_options.append(dict(epilogue=deep_gemm.epilogue.Alpha(alpha) if use_alpha else deep_gemm.epilogue.Identity()))
                         if use_alpha:
                             epilogue_options.extend((dict(alpha=1.0), dict(epilogue=deep_gemm.epilogue.Alpha(1.0))))
@@ -365,6 +407,7 @@ if __name__ == '__main__':
     print(f' > {deep_gemm.__path__}\n')
 
     if get_arch_major() >= 9:
+        test_dense_single_row_c()
         test_gemm()
         test_m_grouped_gemm_contiguous()
         test_m_grouped_gemm_masked()
