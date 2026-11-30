@@ -305,6 +305,56 @@ def kv_cache_cast_to_mxfp8(x: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]
     return x_fp8.view(num_blocks, block_size, num_heads, head_dim + 4), x_cast_back.to(x.dtype)
 
 
+def test_serving_legacy_mqa_logits():
+    if get_arch_major() not in (9, 10) or JIT_DRY_RUN:
+        return
+    torch.manual_seed(123)
+    device = 'cuda'
+    q = torch.randn((2, 32, 128), device=device).to(torch.float8_e4m3fn)
+    kv = torch.randn((64, 128), device=device).to(torch.float8_e4m3fn)
+    scales = torch.ones(64, device=device)
+    weights = torch.rand(2, 32, device=device)
+    starts = torch.tensor([3, 7], dtype=torch.int32, device=device)
+    ends = torch.tensor([41, 57], dtype=torch.int32, device=device)
+    reference, _ = ref_mqa_logits(q, kv, weights, starts, ends)
+    valid = torch.isfinite(reference)
+
+    dense = deep_gemm.fp8_mqa_logits(q, (kv, scales), weights, starts, ends, clean_logits=True)
+    assert dense.shape == (2, 64) and dense.dtype == torch.float32
+    assert torch.equal(torch.isneginf(dense), ~valid)
+    assert float(calc_diff(dense[valid], reference[valid])) < 1e-5
+    combined = deep_gemm.fp8_fp4_mqa_logits((q, None), (kv, scales), weights, starts, ends, clean_logits=True)
+    assert_bitwise_equal(combined, dense, 'legacy combined overload')
+
+    compressed = deep_gemm.fp8_mqa_logits(q, (kv, scales), weights, starts, ends,
+                                          clean_logits=False, max_seqlen_k=64)
+    for row, (lo, hi) in enumerate(((3, 41), (7, 57))):
+        assert float(calc_diff(compressed[row, :hi - lo], dense[row, lo:hi])) < 1e-5
+
+    # Fireworks fixed-request decode uses no indices, including on Blackwell.
+    kv_cache, decoded = kv_cache_cast_to_fp8(kv.float().reshape(1, 64, 1, 128))
+    q_paged = q.reshape(1, 2, 32, 128)
+    lens = ends.reshape(1, 2)
+    blocks = torch.zeros((1, 1), dtype=torch.int32, device=device)
+    metadata = deep_gemm.get_paged_mqa_logits_metadata(lens, 64, deep_gemm.get_num_sms())
+    args = (kv_cache, weights, lens, blocks, metadata, 64)
+    paged = deep_gemm.fp8_paged_mqa_logits(q_paged, *args, clean_logits=False)
+    paged_ref = ref_paged_mqa_logits(q_paged.float(), decoded, weights, lens, blocks, 64)
+    valid = torch.isfinite(paged_ref)
+    assert paged.shape == (2, 64) and paged.dtype == torch.float32
+    assert float(calc_diff(paged[valid], paged_ref[valid])) < 1e-5
+    if get_arch_major() == 10:
+        combined = deep_gemm.fp8_fp4_paged_mqa_logits((q_paged, None), *args)
+        assert_bitwise_equal(combined[valid], paged[valid], 'unindexed SM100 dispatch')
+
+        q_fp4, q_decoded = quantize_mqa_q(q_paged.float(), 'mxfp4')
+        kv_fp4, kv_decoded = kv_cache_cast_to_mxfp4(kv.float().reshape(1, 64, 1, 128))
+        fp4 = deep_gemm.fp8_fp4_paged_mqa_logits(q_fp4, kv_fp4, *args[1:])
+        fp4_ref = ref_paged_mqa_logits(q_decoded.float(), kv_decoded, weights, lens, blocks, 64)
+        assert fp4.dtype == torch.float32
+        assert float(calc_diff(fp4[valid], fp4_ref[valid])) < 1e-5
+
+
 def test_paged_mqa_logits():
     # SM100 flattens varlen requests into `[num_q_tokens, 1]` rows tied together by `indices`; SM90 takes
     # `[batch_size, next_n]` queries. Both give every row its own context length
@@ -725,5 +775,6 @@ if __name__ == '__main__':
     random.seed(0)
 
     test_mqa_logits()
+    test_serving_legacy_mqa_logits()
     test_paged_mqa_logits()
     test_sparse_mqa_logits()

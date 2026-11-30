@@ -68,9 +68,10 @@ from ._C import (
     einsum,
     fp8_einsum,
     # Attention kernels
-    get_mqa_logits_metadata,
+    get_mqa_logits_metadata, get_legacy_mqa_logits_metadata,
+    fp8_mqa_logits, fp8_paged_mqa_logits,
     fp8_fp4_mqa_logits,
-    get_paged_mqa_logits_metadata,
+    get_paged_mqa_logits_metadata, get_legacy_paged_mqa_logits_metadata,
     fp8_fp4_paged_mqa_logits,
     get_sparse_mqa_logits_metadata,
     get_paged_sparse_mqa_logits_metadata,

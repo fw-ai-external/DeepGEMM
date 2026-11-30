@@ -5,6 +5,7 @@
 #include <c10/cuda/CUDAGraphsC10Utils.h>
 
 #include "../utils/compatibility.hpp"
+#include "attention_legacy.hpp"
 
 #include "../jit_kernels/impls/sm100_mqa_logits.hpp"
 #include "../jit_kernels/impls/sm100_sparse_mqa_logits.hpp"
@@ -442,23 +443,69 @@ static torch::Tensor fp8_fp4_paged_sparse_mqa_logits(const std::tuple<torch::Ten
 }
 
 
+// #525's SM100 paged path requires indices; unindexed launches use the
+// serving scheduler and must consume metadata from that same scheduler.
+static torch::Tensor dispatch_paged_mqa_logits_metadata(const torch::Tensor& context_lens, int block_kv,
+                                                        int num_sms, const std::optional<torch::Tensor>& indices) {
+    if (not indices and jit->device.get_arch_major() == 10)
+        return mqa_legacy::get_paged_mqa_logits_metadata(context_lens, block_kv, num_sms, indices);
+    return get_paged_mqa_logits_metadata(context_lens, block_kv, num_sms, indices);
+}
+
+static torch::Tensor dispatch_paged_mqa_logits(
+    const std::tuple<torch::Tensor, std::optional<torch::Tensor>>& q, const torch::Tensor& kv_cache,
+    const torch::Tensor& weights, const torch::Tensor& context_lens, const torch::Tensor& block_table,
+    const torch::Tensor& schedule_meta, const int& max_context_len, const std::optional<torch::Tensor>& indices) {
+    if (not indices and jit->device.get_arch_major() == 10)
+        return mqa_legacy::fp8_fp4_paged_mqa_logits(q, kv_cache, weights, context_lens, block_table, schedule_meta,
+                                                   max_context_len, false, torch::kFloat32, indices);
+    return fp8_fp4_paged_mqa_logits(q, kv_cache, weights, context_lens, block_table, schedule_meta,
+                                   max_context_len, indices);
+}
+
 static void register_apis(pybind11::module_& m) {
     m.def("get_mqa_logits_metadata", &get_mqa_logits_metadata,
           py::arg("cu_seq_len_k_start"), py::arg("cu_seq_len_k_end"),
           py::arg("num_kv_tokens"), py::arg("num_heads"));
-    m.def("fp8_fp4_mqa_logits", &fp8_fp4_mqa_logits,
-          py::arg("q"), py::arg("kv"), py::arg("weights"),
-          py::arg("cu_seq_len_k_start"), py::arg("cu_seq_len_k_end"),
-          py::arg("max_seqlen_k"),
-          py::arg("schedule_meta") = std::nullopt);
-    m.def("get_paged_mqa_logits_metadata", &get_paged_mqa_logits_metadata,
+    m.def("get_paged_mqa_logits_metadata", &dispatch_paged_mqa_logits_metadata,
           py::arg("context_lens"), py::arg("block_kv"), py::arg("num_sms"),
           py::arg("indices") = std::nullopt);
-    m.def("fp8_fp4_paged_mqa_logits", &fp8_fp4_paged_mqa_logits,
+    m.def("fp8_fp4_paged_mqa_logits", &dispatch_paged_mqa_logits,
           py::arg("q"), py::arg("kv_cache"), py::arg("weights"),
           py::arg("context_lens"), py::arg("block_table"), py::arg("schedule_meta"),
           py::arg("max_context_len"),
           py::arg("indices") = std::nullopt);
+    // Require an explicit bool to select the legacy combined ABI; otherwise
+    // the existing #525 overload retains its compressed output contract.
+    m.def("fp8_fp4_mqa_logits", &mqa_legacy::fp8_fp4_mqa_logits,
+          py::arg("q"), py::arg("kv"), py::arg("weights"),
+          py::arg("cu_seq_len_k_start"), py::arg("cu_seq_len_k_end"),
+          py::arg("clean_logits").noconvert(), py::arg("max_seqlen_k") = 0,
+          py::arg("logits_dtype") = torch::kFloat32, py::arg("schedule_meta") = std::nullopt);
+    // Keep the strict-bool overload first: Python bool also converts to int.
+    m.def("fp8_fp4_mqa_logits", &fp8_fp4_mqa_logits,
+          py::arg("q"), py::arg("kv"), py::arg("weights"),
+          py::arg("cu_seq_len_k_start"), py::arg("cu_seq_len_k_end"),
+          py::arg("max_seqlen_k"), py::arg("schedule_meta") = std::nullopt);
+    m.def("fp8_fp4_paged_mqa_logits", &mqa_legacy::fp8_fp4_paged_mqa_logits,
+          py::arg("q"), py::arg("kv_cache"), py::arg("weights"),
+          py::arg("context_lens"), py::arg("block_table"), py::arg("schedule_meta"),
+          py::arg("max_context_len"), py::arg("clean_logits").noconvert(),
+          py::arg("logits_dtype") = torch::kFloat32, py::arg("indices") = std::nullopt);
+    m.def("fp8_mqa_logits", &mqa_legacy::fp8_mqa_logits,
+          py::arg("q"), py::arg("kv"), py::arg("weights"),
+          py::arg("cu_seq_len_k_start"), py::arg("cu_seq_len_k_end"),
+          py::arg("clean_logits") = true, py::arg("max_seqlen_k") = 0);
+    m.def("fp8_paged_mqa_logits", &mqa_legacy::fp8_paged_mqa_logits,
+          py::arg("q"), py::arg("kv_cache"), py::arg("weights"),
+          py::arg("context_lens"), py::arg("block_table"), py::arg("schedule_meta"),
+          py::arg("max_context_len"), py::arg("clean_logits") = false, py::arg("indices") = std::nullopt);
+    // Indexed SM100 metadata and scheduled dense metadata are versioned by entry point.
+    m.def("get_legacy_mqa_logits_metadata", &mqa_legacy::get_mqa_logits_metadata,
+          py::arg("cu_seq_len_k_start"), py::arg("cu_seq_len_k_end"),
+          py::arg("num_kv_tokens"), py::arg("num_heads"));
+    m.def("get_legacy_paged_mqa_logits_metadata", &mqa_legacy::get_paged_mqa_logits_metadata,
+          py::arg("context_lens"), py::arg("block_kv"), py::arg("num_sms"), py::arg("indices") = std::nullopt);
     m.def("get_sparse_mqa_logits_metadata", &get_sparse_mqa_logits_metadata,
           py::arg("cu_seq_len_k_start"), py::arg("cu_seq_len_k_end"), py::arg("num_kv_tokens"),
           py::arg("sparse_kv_block_indices"), py::arg("qk_dtype"), py::arg("sparse_block_kv"),
