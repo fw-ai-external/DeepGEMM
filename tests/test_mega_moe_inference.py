@@ -59,6 +59,27 @@ def _cast_fp8_for_mega_moe_inference(x: torch.Tensor) -> Tuple[torch.Tensor, tor
     return x_fp8, x_sf, x_sf_tma
 
 
+def _reference_gated_fp8(x, weights, args):
+    gate, up = x.chunk(2, dim=-1)
+    if args.activation_clamp is not None:
+        gate = gate.clamp(max=args.activation_clamp)
+        up = up.clamp(-args.activation_clamp, args.activation_clamp)
+    gate, up = gate.float(), up.float()
+    if args.activation == 'geglu':
+        gate = torch.nn.functional.gelu(gate, approximate='tanh')
+    else:
+        beta = 1.0 if args.situ_beta is None else args.situ_beta
+        gate = beta * (gate / beta).tanh() * gate.sigmoid()
+        if args.situ_linear_beta is not None and args.situ_linear_beta != float('inf'):
+            beta = args.situ_linear_beta
+            up = beta * (up / beta).tanh()
+    act = gate * up
+    if weights is not None:
+        act = act * weights.reshape(-1, 1)
+    fp8, _, sf = _cast_fp8_for_mega_moe_inference(act)
+    return fp8, sf
+
+
 def _copy_fp8_sf(dst: torch.Tensor, src: torch.Tensor, num_tokens: int) -> None:
     if num_tokens == 0:
         return
@@ -152,7 +173,7 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
         num_max_tokens_per_rank, num_topk,
         hidden, intermediate_hidden,
         num_shared_experts=num_shared_experts,
-        mma_type=args.mma_type
+        mma_type=args.mma_type, activation=args.activation
     )
 
     # Cast routed weights into FP4 or FP8
@@ -225,10 +246,10 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
                 shared_l2_weights = _cast_fp8_for_mega_moe_inference(shared_l2_weights)[0::2]
 
         transformed_l1_weights, transformed_l2_weights = (
-            deep_gemm.transform_weights_for_mega_moe_inference(l1_weights, l2_weights))
+            deep_gemm.transform_weights_for_mega_moe_inference(l1_weights, l2_weights, activation=args.activation))
         if num_shared_experts > 0:
             transformed_shared_l1_weights, transformed_shared_l2_weights = (
-                deep_gemm.transform_weights_for_mega_moe_inference(shared_l1_weights, shared_l2_weights))
+                deep_gemm.transform_weights_for_mega_moe_inference(shared_l1_weights, shared_l2_weights, activation=args.activation))
         else:
             transformed_shared_l1_weights = transformed_shared_l2_weights = None
 
@@ -266,10 +287,11 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
             y=y, l1_weights=transformed_l1_weights, l2_weights=transformed_l2_weights,
             sym_buffer=buffer,
             cumulative_local_expert_recv_stats=cumulative_local_expert_recv_stats_fused,
-            activation_clamp=args.activation_clamp,
+            activation=args.activation, activation_clamp=args.activation_clamp,
             fast_math=bool(args.fast_math))
         if not is_bf16xbf16:
-            kernel_kwargs.update(rms_weights=rms_weights if args.rms_norm else None, rms_eps=args.rms_eps)
+            kernel_kwargs.update(rms_weights=rms_weights if args.rms_norm else None, rms_eps=args.rms_eps,
+                                 situ_beta=args.situ_beta, situ_linear_beta=args.situ_linear_beta)
         if num_shared_experts > 0:
             kernel_kwargs.update(
                 shared_l1_weights=transformed_shared_l1_weights,
@@ -277,6 +299,25 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
             )
         (deep_gemm.bf16_mega_moe_inference if is_bf16xbf16 else deep_gemm.fp8_fp4_mega_moe_inference)(**kernel_kwargs)
         return y, cumulative_local_expert_recv_stats_fused
+
+    def check_headroom():
+        # Alternate grid sizes without reallocating or rebuilding buffer views.
+        key = 'DG_MEGA_MOE_SM_HEADROOM'
+        saved = os.environ.get(key)
+        try:
+            os.environ[key] = '0'
+            full_y, full_stats = run_fused()
+            full_stats = full_stats.clone()
+            for headroom in (1, 2, 0):
+                os.environ[key] = str(headroom)
+                y, stats = run_fused()
+                assert torch.equal(y, full_y), f'headroom={headroom}, calc_diff={calc_diff(y, full_y)}'
+                assert torch.equal(stats, full_stats)
+        finally:
+            if saved is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = saved
 
     dist_print('Config:', once_in_node=True)
     dist_print(f' > MMA: {args.mma_type}', once_in_node=True)
@@ -354,12 +395,14 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
             else:
                 l1_out = torch.empty((num_tokens, shared_intermediate_hidden * 2), dtype=torch.bfloat16, device='cuda')
                 deep_gemm.fp8_gemm_nt(shared_x, shared_l1_weights, l1_out, recipe=(1, 1, 32), disable_ue8m0_cast=True)
-                l2_in = tilelang_ops.swiglu_apply_weight_to_fp8(
-                    x=l1_out, topk_weights=None,
-                    avail_tokens=None,
-                    num_per_channels=32, use_col_major_scales=True,
-                    clamp_value=args.activation_clamp, fast_math=bool(args.fast_math),
-                    round_scale=True, ue8m0_scale=True, output_bf16=False)
+                if args.activation == 'swiglu':
+                    l2_in = tilelang_ops.swiglu_apply_weight_to_fp8(
+                        x=l1_out, topk_weights=None, avail_tokens=None,
+                        num_per_channels=32, use_col_major_scales=True,
+                        clamp_value=args.activation_clamp, fast_math=bool(args.fast_math),
+                        round_scale=True, ue8m0_scale=True, output_bf16=False)
+                else:
+                    l2_in = _reference_gated_fp8(l1_out, None, args)
                 deep_gemm.fp8_gemm_nt(l2_in, shared_l2_weights, y, recipe=(1, 1, 32), disable_ue8m0_cast=True)
             return y
 
@@ -377,14 +420,21 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
             l1_y = torch.empty((num_recv_tokens, intermediate_hidden * 2), dtype=torch.bfloat16, device='cuda')
             gemm_fn(recv_x, l1_weights, l1_y, handle.psum_num_recv_tokens_per_expert, **gemm_kwargs)
 
-            # SwiGLU
-            swiglu_result = tilelang_ops.swiglu_apply_weight_to_fp8(
-                x=l1_y, topk_weights=recv_topk_weights,
-                avail_tokens=handle.psum_num_recv_tokens_per_expert[-1],
-                num_per_channels=32, use_col_major_scales=True,
-                clamp_value=args.activation_clamp, fast_math=bool(args.fast_math),
-                **swiglu_kwargs)
-            l1_y = swiglu_result[-1] if is_bf16xbf16 else swiglu_result
+            # Gated activation and optional FP8 quantization.
+            if args.activation == 'swiglu':
+                swiglu_result = tilelang_ops.swiglu_apply_weight_to_fp8(
+                    x=l1_y, topk_weights=recv_topk_weights,
+                    avail_tokens=handle.psum_num_recv_tokens_per_expert[-1],
+                    num_per_channels=32, use_col_major_scales=True,
+                    clamp_value=args.activation_clamp, fast_math=bool(args.fast_math),
+                    **swiglu_kwargs)
+                l1_y = swiglu_result[-1] if is_bf16xbf16 else swiglu_result
+            else:
+                # Ignore uninitialized rows beyond the expanded local expert pool.
+                valid_rows = torch.arange(num_recv_tokens, device=l1_y.device) < handle.psum_num_recv_tokens_per_expert[-1]
+                l1_y.masked_fill_(~valid_rows[:, None], 0)
+                weights = recv_topk_weights.reshape(-1).masked_fill(~valid_rows, 0)
+                l1_y = _reference_gated_fp8(l1_y, weights, args)
 
             # L2 GEMM
             l2_y = torch.empty((num_recv_tokens, hidden), dtype=torch.bfloat16, device='cuda')
@@ -410,7 +460,11 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
             assert torch.equal(fused_stats, baseline_stats)
             if args.rms_norm:
                 baseline_y = _rms_norm_reference(baseline_y, rms_weights, args.rms_eps)
-            if fp32_output and args.rms_norm:
+            if args.activation != 'swiglu':
+                # The eager reference and fused CUDA epilogue use different transcendental implementations.
+                diff = calc_diff(fused_y, baseline_y)
+                assert diff < 1e-3, f'calc_diff={diff}'
+            elif fp32_output and args.rms_norm:
                 torch.testing.assert_close(fused_y, baseline_y, rtol=1e-5, atol=1e-6)
             else:
                 assert torch.equal(fused_y, baseline_y), f'calc_diff={calc_diff(fused_y, baseline_y)}'
@@ -419,6 +473,9 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
         dist_print(once_in_node=True)
     else:
         create_inputs()
+
+    if args.check_headroom:
+        check_headroom()
 
     # Count local received tokens
     gathered_topk_idx = uneven_all_gather(topk_idx, group=group)
@@ -514,6 +571,9 @@ if __name__ == '__main__':
     parser.add_argument('--hidden', type=int, default=7168, help='Hidden size')
     parser.add_argument('--intermediate-hidden', type=int, default=3072, help='Intermediate hidden size')
     parser.add_argument('--num-shared-experts', type=int, default=1, help='Number of shared experts (use 0 to disable)')
+    parser.add_argument('--activation', choices=('swiglu', 'geglu', 'situ'), default='swiglu')
+    parser.add_argument('--situ-beta', type=float, default=None)
+    parser.add_argument('--situ-linear-beta', type=float, default=None)
     parser.add_argument('--activation-clamp', type=float, default=10, help='Clamp value for activation')
     parser.add_argument('--num-experts', type=int, default=384, help='Number of experts')
     parser.add_argument('--num-topk', type=int, default=6, help='Number of expert selections')
@@ -526,6 +586,7 @@ if __name__ == '__main__':
     parser.add_argument('--use-localization', action='store_true', help='Localize the weights into the locality domains (requires MLOPart)')
 
     # Test settings
+    parser.add_argument('--check-headroom', action='store_true', help='Compare full and partial grids on the same buffer')
     parser.add_argument('--num-correctness-tests', type=int, default=None, help='Pressure test')
     parser.add_argument('--dump-profile-traces', type=str, default='', help='Dump profiling trace JSONs')
     parser.add_argument('--local-rank-idx', type=int, default=None, help='Run as single process with this local rank (e.g. for NCU prof)')

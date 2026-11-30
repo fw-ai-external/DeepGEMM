@@ -31,7 +31,10 @@ static void sm100_fp8_fp4_mega_moe_inference(
     const int& num_shared_experts,
     const int& num_tokens, const int& num_topk,
     const int& hidden, const int& intermediate_hidden,
+    const int num_sms,
+    const mega_moe::inference::Activation activation,
     const float& activation_clamp,
+    const float& situ_beta, const float& situ_linear_beta,
     const bool& fast_math,
     const std::optional<torch::Tensor>& rms_weights,
     const float& rms_eps
@@ -75,7 +78,7 @@ static void sm100_fp8_fp4_mega_moe_inference(
         sf_smem_outer_dim, static_cast<int>(l1_weights_sf.stride(-1))
     );
     // NOTES: L1 output and L2 activations are essentially the same tensor.
-    // Post-SwiGLU output has half the N width (`BLOCK_N / 2` per input tile),
+    // Post-activation output has half the N width (`BLOCK_N / 2` per input tile),
     // so the swizzle mode is also halved (128 -> 64).
     const auto tensor_map_l1_output = make_tma_2d_desc(
         l2_acts,
@@ -172,7 +175,15 @@ static void sm100_fp8_fp4_mega_moe_inference(
     if (cumulative_local_expert_recv_stats.has_value())
         cumulative_local_expert_recv_stats_ptr = cumulative_local_expert_recv_stats->data_ptr<int>();
 
-    const auto num_sms = get_num_sms_for_mega_moe_inference();
+    const auto activation_name = [activation] {
+        using mega_moe::inference::Activation;
+        switch (activation) {
+            case Activation::SwiGLU: return "mega_moe::inference::Activation::SwiGLU";
+            case Activation::GeGLU: return "mega_moe::inference::Activation::GeGLU";
+            case Activation::SiTU: return "mega_moe::inference::Activation::SiTU";
+        }
+        DG_HOST_UNREACHABLE("Unsupported Mega MoE inference activation");
+    }();
 
     // Compile
     const auto kernel = jit->compile("sm100_fp8_fp4_mega_moe_inference", std::format(R"(
@@ -195,8 +206,8 @@ static void __instantiate_kernel() {{
         {},
         {},
         {}, {}, {},
-        {}, {},
-        {},
+        {}, {}, {},
+        {}, {}, {}, {},
         {}, {},
         {}, {}
     >);
@@ -213,8 +224,9 @@ static void __instantiate_kernel() {{
         config.num_stages,
         config.num_bytes_per_pull, config.num_pull_tokens,
         config.num_dispatch_threads, config.num_non_epilogue_threads, config.num_epilogue_threads,
-        num_sms, num_ranks,
-        to_string(activation_clamp),
+        num_sms, num_ranks, sm_locality_domains.defined(),
+        activation_name, to_string(activation_clamp),
+        to_string(situ_beta), to_string(situ_linear_beta),
         fast_math ? "true" : "false",
         rms_weights.has_value(),
         to_string(l1_weights.scalar_type()),
@@ -251,7 +263,7 @@ static void __instantiate_kernel() {{
         tensor_map_shared_l2_weights,
         tensor_map_shared_l2_weights_sf,
         partial_act_maps,
-        sm_locality_domains.data_ptr<uint8_t>(),
+        sm_locality_domains.defined() ? sm_locality_domains.data_ptr<uint8_t>() : nullptr,
         rms_weights.has_value() ? rms_weights->data_ptr() : nullptr,
         rms_eps);
 }

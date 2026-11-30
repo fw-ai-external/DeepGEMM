@@ -31,7 +31,7 @@ template <
     uint32_t kNumBytesPerPull, uint32_t kNumPullTokens,
     uint32_t kNumDispatchThreads, uint32_t kNumNonEpilogueThreads,
     uint32_t kNumEpilogueThreads,
-    uint32_t kNumSMs, uint32_t kNumRanks,
+    uint32_t kNumSMs, uint32_t kNumRanks, bool kUseLocality,
     float kActivationClamp,
     bool kFastMath,
     bool kHasShared = (kNumSharedExperts > 0),
@@ -72,9 +72,9 @@ sm100_bf16_mega_moe_inference_impl(
     using Barrier = cutlass::arch::ClusterTransactionBarrier;
     using Allocator = cute::TMEM::Allocator2Sm;
 
-    // Use one domain when clusters cannot split evenly across device locality domains
+    // Partial grids may not have any resident CTAs in a given locality domain.
     constexpr uint32_t kNumLocalityDomains =
-        L1_SHAPE_N % (BLOCK_N * 2 * kNumDeviceLocalityDomains) == 0 and
+        kUseLocality and L1_SHAPE_N % (BLOCK_N * 2 * kNumDeviceLocalityDomains) == 0 and
         L2_SHAPE_N % (BLOCK_N * 2 * kNumDeviceLocalityDomains) == 0 ? kNumDeviceLocalityDomains : 1;
 
     // Template checks

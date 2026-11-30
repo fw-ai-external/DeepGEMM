@@ -1,10 +1,13 @@
 #pragma once
 
 #include <algorithm>
+#include <charconv>
 #include <cmath>
+#include <cstdlib>
 #include <format>
 #include <iostream>
 #include <string>
+#include <string_view>
 #include <tuple>
 #include <unordered_set>
 #include <utility>
@@ -67,11 +70,37 @@ struct MegaMoEInferenceConfig {
     }
 };
 
-// We need to distribute work across locality domains, so we must use the whole GPU
-static int get_num_sms_for_mega_moe_inference() {
+static int get_num_device_sms_for_mega_moe_inference() {
     const auto num_sms = runtime->get_num_sms();
-    DG_HOST_ASSERT(num_sms == jit->device.get_num_sms());
+    DG_HOST_ASSERT(num_sms == jit->device.get_num_sms() and num_sms >= 2 and num_sms % 2 == 0);
     return num_sms;
+}
+
+// Reserve whole two-CTA clusters for co-resident kernels. Read on each launch,
+// not when sizing the symmetric buffer, so callers can vary it per call.
+static int get_num_sms_for_mega_moe_inference(const int num_device_sms) {
+    int headroom = 0;
+    if (const auto* env = std::getenv("DG_MEGA_MOE_SM_HEADROOM")) {
+        const std::string_view value(env);
+        const auto end = value.data() + value.size();
+        const auto [ptr, ec] = std::from_chars(value.data(), end, headroom);
+        DG_HOST_ASSERT(ec == std::errc{} and ptr == end and headroom >= 0 and
+                       "DG_MEGA_MOE_SM_HEADROOM must be a non-negative integer");
+    }
+    DG_HOST_ASSERT(headroom <= num_device_sms - 2 and
+                   "DG_MEGA_MOE_SM_HEADROOM must leave at least one two-CTA cluster");
+    return num_device_sms - (headroom + headroom % 2);
+}
+
+static mega_moe::inference::Activation parse_mega_moe_inference_activation(const std::string& activation) {
+    using mega_moe::inference::Activation;
+    if (activation == "swiglu")
+        return Activation::SwiGLU;
+    if (activation == "geglu")
+        return Activation::GeGLU;
+    if (activation == "situ")
+        return Activation::SiTU;
+    DG_HOST_UNREACHABLE("Unsupported Mega MoE inference activation");
 }
 
 static MmaKind parse_mma_kind(const std::string& mma_type_str) {

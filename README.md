@@ -115,7 +115,7 @@ For more details and the paged version `fp8_fp4_paged_mqa_logits`, please refer 
 
 #### Mega MoE inference
 
-FP8 inputs with FP8/FP4 weights. `x` and each weight are `(data, sf)` tuples; the caller allocates BF16 `y`.
+FP8 inputs with FP8/FP4 weights. `x` and each weight are `(data, sf)` tuples; the caller allocates BF16 or FP32 `y`.
 
 ```python
 buffer = deep_gemm.get_symm_buffer_for_mega_moe_inference(
@@ -130,6 +130,19 @@ buffer.topk_idx[:num_tokens].copy_(topk_idx)
 buffer.topk_weights[:num_tokens].copy_(topk_weights)
 deep_gemm.fp8_fp4_mega_moe_inference(y, l1, l2, buffer)
 ```
+
+For FP8/FP4 and FP8/FP8, pass `activation='geglu'` (tanh GELU) or `activation='situ'` to
+select a different gated activation for routed and shared experts. Gate/up weight layout is
+unchanged. SiTU accepts `situ_beta` (default `1`) and `situ_linear_beta` (default `inf`, no
+soft clamp on the up projection). Fused RMSNorm remains optional for all three activations:
+pass `rms_weights` of the same dtype as `y` and a positive `rms_eps` to enable it.
+
+`DG_MEGA_MOE_SM_HEADROOM` reserves SMs for co-resident kernels in both FP8/FP4 and BF16
+Mega MoE inference. Unset or `0` uses the full grid; positive values round up to a pair and
+must leave at least one two-CTA cluster. The setting is read at launch and can change without
+reallocating the symmetric buffer. Partial grids schedule from one queue rather than relying
+on workers in every locality domain. Headroom reduces contention but does not guarantee
+co-residency.
 
 #### Utilities
 

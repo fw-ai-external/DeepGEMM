@@ -55,6 +55,10 @@ struct EpilogueOperatorArgs {
     const void* bias = nullptr;
 };
 
+namespace mega_moe::inference {
+enum class Activation { SwiGLU, GeGLU, SiTU };
+}
+
 static constexpr uint32_t kNumDeviceLocalityDomains = 2;
 
 } // namespace deep_gemm

@@ -27,6 +27,7 @@ static void sm100_bf16_mega_moe_inference(
     const int& num_shared_experts,
     const int& num_tokens, const int& num_topk,
     const int& hidden, const int& intermediate_hidden,
+    const int num_sms,
     const float& activation_clamp,
     const bool& fast_math
 ) {
@@ -94,8 +95,6 @@ static void sm100_bf16_mega_moe_inference(
     if (cumulative_local_expert_recv_stats.has_value())
         cumulative_local_expert_recv_stats_ptr = cumulative_local_expert_recv_stats->data_ptr<int>();
 
-    const auto num_sms = get_num_sms_for_mega_moe_inference();
-
     // Compile
     const auto kernel = jit->compile("sm100_bf16_mega_moe_inference", std::format(R"(
 #include <deep_gemm/impls/sm100_bf16_mega_moe_inference.cuh>
@@ -115,9 +114,8 @@ static void __instantiate_kernel() {{
         {},
         {},
         {}, {}, {},
-        {}, {},
-        {},
-        {}
+        {}, {}, {},
+        {}, {}
     >);
 }};
 )", num_max_tokens_per_rank,
@@ -130,7 +128,7 @@ static void __instantiate_kernel() {{
         config.num_stages,
         config.num_bytes_per_pull, config.num_pull_tokens,
         config.num_dispatch_threads, config.num_non_epilogue_threads, config.num_epilogue_threads,
-        num_sms, num_ranks,
+        num_sms, num_ranks, sm_locality_domains.defined(),
         to_string(activation_clamp),
         fast_math ? "true" : "false"));
 
@@ -156,7 +154,7 @@ static void __instantiate_kernel() {{
         tensor_map_shared_l1_output,
         tensor_map_shared_l2_acts,
         tensor_map_shared_l2_weights,
-        sm_locality_domains.data_ptr<uint8_t>());
+        sm_locality_domains.defined() ? sm_locality_domains.data_ptr<uint8_t>() : nullptr);
 }
 
 } // namespace deep_gemm

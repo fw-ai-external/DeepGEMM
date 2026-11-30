@@ -33,8 +33,9 @@ template <
     uint32_t kNumBytesPerPull, uint32_t kNumPullTokens,
     uint32_t kNumDispatchThreads, uint32_t kNumNonEpilogueThreads,
     uint32_t kNumEpilogueThreads,
-    uint32_t kNumSMs, uint32_t kNumRanks,
-    float kActivationClamp,
+    uint32_t kNumSMs, uint32_t kNumRanks, bool kUseLocality,
+    mega_moe::inference::Activation kActivation, float kActivationClamp,
+    float kSituBeta, float kSituLinearBeta,
     bool kFastMath, bool kWithRMSNorm,
     typename weight_dtype_t, typename output_dtype_t,
     bool kHasShared = (kNumSharedExperts > 0),
@@ -89,9 +90,9 @@ sm100_fp8_fp4_mega_moe_inference_impl(
     constexpr bool kIsOutputFP32 = cute::is_same_v<output_dtype_t, float>;
     DG_STATIC_ASSERT(kIsOutputFP32 or cute::is_same_v<output_dtype_t, nv_bfloat16>, "Invalid output dtype");
 
-    // Use one domain when clusters cannot split evenly across device locality domains
+    // Partial grids may not have any resident CTAs in a given locality domain.
     constexpr uint32_t kNumLocalityDomains =
-        L1_SHAPE_N % (BLOCK_N * 2 * kNumDeviceLocalityDomains) == 0 and
+        kUseLocality and L1_SHAPE_N % (BLOCK_N * 2 * kNumDeviceLocalityDomains) == 0 and
         L2_SHAPE_N % (BLOCK_N * 2 * kNumDeviceLocalityDomains) == 0 ? kNumDeviceLocalityDomains : 1;
 
     // Template checks
@@ -194,7 +195,7 @@ sm100_fp8_fp4_mega_moe_inference_impl(
     constexpr uint32_t kNumScheduleConsumerThreads = 2 * kNumEpilogueThreads;
 
     // Shared memory sizes
-    // NOTES: FP8 CD output for L1 (2 TMA stages, BLOCK_N/2 post-SwiGLU), BF16 output for L2 (no TMA, a single stage)
+    // NOTES: FP8 CD output for L1 (2 TMA stages, BLOCK_N/2 post-activation), BF16 output for L2 (no TMA, a single stage)
     constexpr uint32_t L1_OUT_BLOCK_N = BLOCK_N / 2;
     constexpr uint32_t AMAX_REDUCTION_WARP_BUFFER_SIZE = STORE_BLOCK_M / 2; // float2
 
@@ -1107,7 +1108,7 @@ sm100_fp8_fp4_mega_moe_inference_impl(
                     while (ptx::ld_acq(l2_empty_ptr) != num_expected_blocks);
                 }
 
-                // Unified L1 epilogue: SwiGLU in-place using granularity 8 interleaved weights
+                // Unified L1 epilogue: gated activation in-place using granularity 8 interleaved weights
                 float stored_cached_weight = 1.0f;
 
                 #pragma unroll
@@ -1167,7 +1168,7 @@ sm100_fp8_fp4_mega_moe_inference_impl(
                             shared_storage.tmem_empty_barriers[accum_stage_idx].arrive(0u);
                         }
 
-                        // Apply SwiGLU: silu(gate) * up
+                        // Apply the gated activation before route weighting and FP8 quantization.
                         const auto fp32_values = reinterpret_cast<float2*>(raw_values[i % 2]);
                         #pragma unroll
                         for (uint32_t k = 0; k < 2; ++ k) {
@@ -1180,19 +1181,43 @@ sm100_fp8_fp4_mega_moe_inference_impl(
                                 bf16_up = ptx::clamp_bf16x2_no_nan(bf16_up, {kActivationClamp, kActivationClamp});
                             }
 
-                            // SwiGLU
-                            auto gate = ptx::cvt_bf16x2_to_fp32x2(bf16_gate);
-                            const auto neg_gate_exp = kFastMath ?
-                                math::fast_exp_ftz(make_float2(-gate.x, -gate.y)) :
-                                make_float2(expf(-gate.x), expf(-gate.y));
-                            const auto denom = __fadd2_rn({1.0f, 1.0f}, neg_gate_exp);
-                            if constexpr (kFastMath) {
-                                gate = __fmul2_rn(gate, {math::fast_rcp(denom.x), math::fast_rcp(denom.y)});
-                            } else {
-                                gate = {gate.x / denom.x, gate.y / denom.y};
+                            using mega_moe::inference::Activation;
+                            const auto gate = ptx::cvt_bf16x2_to_fp32x2(bf16_gate);
+                            auto up = ptx::cvt_bf16x2_to_fp32x2(bf16_up);
+                            auto z = gate;
+                            auto numerator = gate;
+                            if constexpr (kActivation == Activation::GeGLU) {
+                                // tanh GELU = gate * sigmoid(2 * sqrt(2/pi) * (gate + 0.044715 * gate^3)).
+                                constexpr float kAlpha = 1.5957691216057308f, kBeta = 0.044715f;
+                                const auto gate_sq = __fmul2_rn(gate, gate);
+                                z = __fmul2_rn({kAlpha, kAlpha}, __fmul2_rn(gate,
+                                    __fadd2_rn({1.0f, 1.0f}, __fmul2_rn({kBeta, kBeta}, gate_sq))));
+                            } else if constexpr (kActivation == Activation::SiTU) {
+                                // Keep sigmoid(gate); soft-clamp the gate numerator and optionally up.
+                                const auto soft_clamp = [](const float2& x, const float beta) {
+                                    const auto tanh_fn = [](const float v) {
+                                        if constexpr (kFastMath) {
+                                            float result;
+                                            asm("tanh.approx.f32 %0, %1;" : "=f"(result) : "f"(v));
+                                            return result;
+                                        } else {
+                                            return tanhf(v);
+                                        }
+                                    };
+                                    return __fmul2_rn({beta, beta}, make_float2(tanh_fn(x.x / beta), tanh_fn(x.y / beta)));
+                                };
+                                numerator = soft_clamp(gate, kSituBeta);
+                                if constexpr (kSituLinearBeta != cute::numeric_limits<float>::infinity())
+                                    up = soft_clamp(up, kSituLinearBeta);
                             }
-                            const auto up = ptx::cvt_bf16x2_to_fp32x2(bf16_up);
-                            activation_values[i][k] = __fmul2_rn(__fmul2_rn(gate, up), weights);
+                            const auto neg_exp = kFastMath ?
+                                math::fast_exp_ftz(make_float2(-z.x, -z.y)) :
+                                make_float2(expf(-z.x), expf(-z.y));
+                            const auto denom = __fadd2_rn({1.0f, 1.0f}, neg_exp);
+                            const auto activated = kFastMath ?
+                                __fmul2_rn(numerator, {math::fast_rcp(denom.x), math::fast_rcp(denom.y)}) :
+                                make_float2(numerator.x / denom.x, numerator.y / denom.y);
+                            activation_values[i][k] = __fmul2_rn(__fmul2_rn(activated, up), weights);
                         }
 
                         // Amax reduction (thread-level)
@@ -1247,7 +1272,7 @@ sm100_fp8_fp4_mega_moe_inference_impl(
                         const auto smem_ptr = reinterpret_cast<uint8_t*>(shared_storage.smem_d.l1.data[epilogue_wg_idx][tma_stage_idx])
                             + i * ATOM_M * L1_OUT_BLOCK_N
                             + row * L1_OUT_BLOCK_N
-                            // Use 64B swizzle for SwiGLU, so divided by 2
+                            // Use 64B swizzle for the gated output, so divided by 2
                             + (col ^ (row / 2)) * kNumBankGroupBytes;
                         ptx::SM100_U8x4_STSM_T<__nv_fp8x4_e4m3>::copy(fp8x4_values, smem_ptr);
 

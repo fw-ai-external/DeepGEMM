@@ -28,7 +28,8 @@ class MegaMoEInferenceSymmetricBuffer(SymmetricBuffer):
         num_max_tokens_per_rank = align(num_max_tokens_per_rank, _C.get_token_alignment_for_mega_moe_inference())
 
         # Init
-        assert activation == 'swiglu', f'Only `swiglu` activation is supported, got `{activation}`'
+        supported = ('swiglu',) if mma_type == 'bf16xbf16' else ('swiglu', 'geglu', 'situ')
+        assert activation in supported, f'Unsupported activation `{activation}` for `{mma_type}`'
         self.num_experts = num_experts
         self.num_max_tokens_per_rank = num_max_tokens_per_rank
         self.num_topk = num_topk
@@ -117,7 +118,8 @@ def transform_weights_for_mega_moe_inference(
     activation: str = 'swiglu'
 ) -> Tuple[Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]],
            Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]]:
-    assert activation == 'swiglu', f'Only `swiglu` activation is supported, got `{activation}`'
+    supported = ('swiglu', 'geglu', 'situ') if isinstance(l1_weights, tuple) else ('swiglu',)
+    assert activation in supported, f'Unsupported activation `{activation}` for these weights'
     if isinstance(l1_weights, tuple):
         # FP8/FP4: interleave gate/up for weight and SF, then transpose L1 SF for UTCCP
         l1_w = _interleave_weights(l1_weights[0])
@@ -145,9 +147,16 @@ def fp8_fp4_mega_moe_inference(
     activation_clamp: Optional[float] = None,
     fast_math: bool = True,
     rms_weights: Optional[torch.Tensor] = None,
-    rms_eps: Optional[float] = None
+    rms_eps: Optional[float] = None,
+    *,
+    situ_beta: Optional[float] = None,
+    situ_linear_beta: Optional[float] = None,
 ) -> None:
     """Run fused Mega MoE inference with optional RMSNorm.
+
+    ``activation`` is ``swiglu``, ``geglu`` (tanh GELU), or ``situ``.
+    SiTU defaults to a gate beta of 1 and no soft clamp on the up projection
+    (``situ_linear_beta=None`` or positive infinity).
 
     ``y`` may be BF16 or FP32. With RMSNorm, ``rms_eps`` must be supplied
     explicitly and ``rms_weights`` must match ``y.dtype``: BF16 mode normalizes
@@ -167,7 +176,8 @@ def fp8_fp4_mega_moe_inference(
         sym_buffer.num_experts, sym_buffer.num_topk,
         recipe,
         activation, activation_clamp,
-        fast_math, rms_weights, rms_eps
+        fast_math, rms_weights, rms_eps,
+        situ_beta, situ_linear_beta,
     )
 
 

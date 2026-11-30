@@ -47,15 +47,17 @@ get_symm_buffer_size_for_mega_moe_inference(
     DG_HOST_ASSERT(num_max_tokens_per_rank >= 0 and num_max_tokens_per_rank <=
                    layout::inference::MegaMoESignals::kNumMaxSharedL2Blocks * layout::inference::kMinCandidateBlockM);
     DG_HOST_ASSERT(num_topk >= 0 and num_topk <= num_experts);
-    DG_HOST_ASSERT(activation == "swiglu");
+    const auto mma_kind = parse_mma_kind(mma_type);
+    const auto activation_type = parse_mega_moe_inference_activation(activation);
+    DG_HOST_ASSERT(mma_kind != MmaKind::BF16 or activation_type == Activation::SwiGLU);
     DG_HOST_ASSERT(num_shared_experts >= 0);
     DG_HOST_ASSERT(intermediate_hidden > 0 and
                    num_shared_experts <= std::numeric_limits<int>::max() / intermediate_hidden);
     DG_HOST_ASSERT(hidden > 0 and hidden <= std::numeric_limits<int>::max() / 2);
 
-    // Ring capacity: worst-case live pool blocks over all candidate BLOCK_M; mirrors the kernel assert.
-    // TODO: we temporarily assume the SM count is consistent with the runtime value
-    const auto num_sms = get_num_sms_for_mega_moe_inference();
+    // Ring dimensions determine subsequent symmetric-buffer offsets. Keep them
+    // independent of per-call headroom, including for already-created views.
+    const auto num_device_sms = get_num_device_sms_for_mega_moe_inference();
     const auto num_experts_per_rank = num_experts / num_ranks;
     const auto num_active_topk = std::min(num_topk, num_experts_per_rank);
     const auto num_max_routed_tokens = num_max_tokens_per_rank * num_ranks * num_active_topk;
@@ -67,14 +69,16 @@ get_symm_buffer_size_for_mega_moe_inference(
     int num_ring_tokens = 0;
     for (const auto& block_m: layout::inference::kCandidateBlockM) {
         const auto num_pool_blocks = ceil_div(num_max_routed_tokens, block_m) + num_experts_per_rank;
-        const auto num_live_pool_blocks = mega_moe::inference::get_num_max_live_pool_blocks(
-            num_pool_blocks, num_sms, hidden, intermediate_hidden);
-        num_ring_tokens = std::max(num_ring_tokens, num_live_pool_blocks * block_m);
+        // Wave rounding is not monotonic in the grid size, so the full grid
+        // alone does not necessarily bound the capacity of every partial grid.
+        for (int num_sms = 2; num_sms <= num_device_sms; num_sms += 2) {
+            const auto num_live_pool_blocks = get_num_max_live_pool_blocks(
+                num_pool_blocks, num_sms, hidden, intermediate_hidden);
+            num_ring_tokens = std::max(num_ring_tokens, num_live_pool_blocks * block_m);
+        }
     }
     num_ring_tokens = math::align(num_ring_tokens, layout::inference::kLCMCandidateBlockM);
 
-    // Parse MMA type
-    const auto mma_kind = parse_mma_kind(mma_type);
     const auto with_sf = is_mma_with_sf(mma_kind);
 
     // A batch must not wait on its own unpublished tokens; cover the complete pool when batching.
@@ -189,7 +193,9 @@ static void fp8_fp4_mega_moe_inference(
     const std::optional<float>& activation_clamp_opt,
     const bool& fast_math,
     const std::optional<torch::Tensor>& rms_weights,
-    const std::optional<float>& rms_eps
+    const std::optional<float>& rms_eps,
+    const std::optional<float>& situ_beta_opt,
+    const std::optional<float>& situ_linear_beta_opt
 ) {
     const auto [l1_weights, l1_weights_sf] = l1_weights_tuple;
     const auto [l2_weights, l2_weights_sf] = l2_weights_tuple;
@@ -198,13 +204,19 @@ static void fp8_fp4_mega_moe_inference(
     const auto num_tokens = static_cast<int>(y.size(0));
     const auto [rm, rn, rk] = recipe;
     DG_HOST_ASSERT(rm == 1 and rn == 1 and rk == 32);
-    DG_HOST_ASSERT(activation == "swiglu");
+    const auto activation_type = parse_mega_moe_inference_activation(activation);
     DG_HOST_ASSERT(shared_l1_weights_tuple_opt.has_value() == shared_l2_weights_tuple_opt.has_value());
 
     // Activation checks
     const auto activation_clamp =
         activation_clamp_opt.value_or(std::numeric_limits<float>::infinity());
-    DG_HOST_ASSERT(activation_clamp > 0);
+    DG_HOST_ASSERT(activation_clamp >= 0);
+    const auto situ_beta = situ_beta_opt.value_or(1.0f);
+    const auto situ_linear_beta = situ_linear_beta_opt.value_or(std::numeric_limits<float>::infinity());
+    DG_HOST_ASSERT(std::isfinite(situ_beta) and situ_beta > 0);
+    DG_HOST_ASSERT(situ_linear_beta > 0);
+    DG_HOST_ASSERT(activation_type == Activation::SiTU or
+                   (not situ_beta_opt.has_value() and not situ_linear_beta_opt.has_value()));
 
     // Tensor checks
     const auto arch_major = jit->device.get_arch_major();
@@ -285,6 +297,9 @@ static void fp8_fp4_mega_moe_inference(
 
     // Dispatch into different architectures
     if (arch_major == 10) {
+        const auto num_device_sms = get_num_device_sms_for_mega_moe_inference();
+        const auto num_sms = get_num_sms_for_mega_moe_inference(num_device_sms);
+        const bool use_locality = num_sms == num_device_sms;
         sm100_fp8_fp4_mega_moe_inference(
             y,
             l1_acts, l1_acts_sf,
@@ -295,7 +310,7 @@ static void fp8_fp4_mega_moe_inference(
             l1_weights_sf, l2_weights_sf,
             shared_l1_weights, shared_l2_weights,
             shared_l1_weights_sf, shared_l2_weights_sf,
-            locality_domain::get_balanced_sm_locality_domains(),
+            use_locality ? locality_domain::get_balanced_sm_locality_domains() : torch::Tensor(),
             cumulative_local_expert_recv_stats,
             sym_buffer_ptrs,
             rank_idx, num_max_tokens_per_rank,
@@ -303,7 +318,7 @@ static void fp8_fp4_mega_moe_inference(
             num_shared_experts,
             num_tokens, num_topk,
             hidden, intermediate_hidden,
-            activation_clamp, fast_math,
+            num_sms, activation_type, activation_clamp, situ_beta, situ_linear_beta, fast_math,
             rms_weights, rms_eps.value_or(0.0f)
         );
     } else {
@@ -399,13 +414,16 @@ static void bf16_mega_moe_inference(
 
     // Dispatch into different architectures
     if (arch_major == 10) {
+        const auto num_device_sms = get_num_device_sms_for_mega_moe_inference();
+        const auto num_sms = get_num_sms_for_mega_moe_inference(num_device_sms);
+        const bool use_locality = num_sms == num_device_sms;
         sm100_bf16_mega_moe_inference(
             y,
             l1_acts, l2_acts,
             shared_l1_acts, shared_l2_acts,
             l1_weights, l2_weights,
             shared_l1_weights, shared_l2_weights,
-            locality_domain::get_balanced_sm_locality_domains(),
+            use_locality ? locality_domain::get_balanced_sm_locality_domains() : torch::Tensor(),
             cumulative_local_expert_recv_stats,
             sym_buffer_ptrs,
             rank_idx, num_max_tokens_per_rank,
@@ -413,7 +431,7 @@ static void bf16_mega_moe_inference(
             num_shared_experts,
             num_tokens, num_topk,
             hidden, intermediate_hidden,
-            activation_clamp, fast_math
+            num_sms, activation_clamp, fast_math
         );
     } else {
         DG_HOST_UNREACHABLE("Unsupported architecture");
@@ -429,7 +447,16 @@ static void register_apis(pybind11::module_& m) {
     m.def("get_token_alignment_for_mega_moe_inference", &get_token_alignment_for_mega_moe_inference);
     m.def("get_block_m_for_mega_moe_inference", &get_block_m_for_mega_moe_inference);
     m.def("get_symm_buffer_size_for_mega_moe_inference", &get_symm_buffer_size_for_mega_moe_inference);
-    m.def("fp8_fp4_mega_moe_inference", &fp8_fp4_mega_moe_inference);
+    namespace py = pybind11;
+    m.def("fp8_fp4_mega_moe_inference", &fp8_fp4_mega_moe_inference,
+        py::arg("y"), py::arg("l1_weights"), py::arg("l2_weights"),
+        py::arg("shared_l1_weights"), py::arg("shared_l2_weights"),
+        py::arg("cumulative_local_expert_recv_stats"), py::arg("sym_buffer"),
+        py::arg("sym_buffer_ptrs"), py::arg("rank_idx"), py::arg("num_max_tokens_per_rank"),
+        py::arg("num_experts"), py::arg("num_topk"), py::arg("recipe"),
+        py::arg("activation"), py::arg("activation_clamp"), py::arg("fast_math"),
+        py::arg("rms_weights"), py::arg("rms_eps"),
+        py::arg("situ_beta_opt") = py::none(), py::arg("situ_linear_beta_opt") = py::none());
     m.def("bf16_mega_moe_inference", &bf16_mega_moe_inference);
 }
 
