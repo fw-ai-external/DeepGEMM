@@ -1392,11 +1392,70 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
             once_in_node=mismatch_count == 0)
         return mismatch_count
 
+    # The native path runs the fused kernel with fast math, so its gated
+    # activation cannot reproduce this reference bitwise: the sigmoid's
+    # `gate / (1 + exp(-gate))` becomes `gate * rcp.approx.ftz.f32(...)`, and
+    #   * a separately rounded reciprocal moves the FP32 product across a BF16
+    #     tie (one BF16 ULP, which the route-weight multiply and the L2 GEMM
+    #     can widen by a few ULP), and
+    #   * its FTZ reciprocal flushes the sigmoid tail (gate <~ -87) to zero
+    #     where aten keeps subnormal FP32 results.
+    # Both stay inside the bound below. Every other element must be exact, and
+    # only a small share of a tensor may differ at all, so a real regression
+    # (a wrong route, weight or activation) still fails loudly.
+    kActivationTieUlps = 8
+    kActivationTailFloor = 2.0 ** -60
+    kActivationMismatchFraction = 1.0e-3
+
+    def bf16_parity_violations(
+        name: str,
+        actual: torch.Tensor,
+        expected: torch.Tensor,
+    ) -> int:
+        """Count elements outside the documented fast-math round-off bound."""
+        mismatch = actual != expected
+        mismatch_count = int(mismatch.sum().item())
+        if not mismatch_count:
+            return 0
+        if not args.fast_math:
+            # The non-fast-math activation is expression-for-expression the
+            # aten.silu expression, so exact parity is still required.
+            return mismatch_count
+        ulps = bf16_ulp_distance(
+            actual[mismatch], expected[mismatch])
+        abs_diff = (
+            actual[mismatch].float() - expected[mismatch].float()).abs()
+        violations = (
+            (ulps > kActivationTieUlps) &
+            (abs_diff > kActivationTailFloor))
+        violation_count = int(violations.sum().item())
+        limit = max(
+            1, int(kActivationMismatchFraction * actual.numel()))
+        if mismatch_count > limit:
+            # Plain print: dist_print synchronizes, and ranks can disagree on
+            # whether a tensor has mismatches.
+            print(
+                f' > rank {rank_idx} {name}: {mismatch_count} mismatches '
+                f'exceed the fast-math round-off share '
+                f'({limit}/{actual.numel()})',
+                flush=True)
+            return mismatch_count
+        if not violation_count:
+            print(
+                f' > rank {rank_idx} {name}: {mismatch_count} mismatch(es) '
+                f'inside the fast-math round-off bound '
+                f'({kActivationTieUlps} ULP, abs floor '
+                f'{kActivationTailFloor:.3g})',
+                flush=True)
+        return violation_count
+
     def report_forward_stage_parity(
         fused_y: torch.Tensor,
         ref_y: torch.Tensor,
     ) -> None:
-        final_mismatches = report_bf16_parity(
+        report_bf16_parity(
+            'Stage final', fused_y, ref_y)
+        final_violations = bf16_parity_violations(
             'Stage final', fused_y, ref_y)
         if reference_stages['final_expert'] is not None:
             report_bf16_parity(
@@ -1404,8 +1463,9 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
                 fused_y,
                 reference_stages['final_expert'])
         if saved_l1_preact is None:
-            assert final_mismatches == 0, (
-                'native grouped-MM final output must be bitwise equal')
+            assert final_violations == 0, (
+                'native grouped-MM final output left the BF16 round-off '
+                'bound of the reference')
             return
 
         valid_rows = torch.isfinite(
@@ -1442,9 +1502,13 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
             actual_stages['down'] = (
                 saved_down_unweighted[native_pool_indices])
         first_difference = (
-            'final' if final_mismatches else None)
+            'final' if final_violations else None)
         for stage in actual_stages:
             mismatch_count = report_bf16_parity(
+                f'Stage {stage}',
+                actual_stages[stage],
+                reference_stages[stage])
+            violations = bf16_parity_violations(
                 f'Stage {stage}',
                 actual_stages[stage],
                 reference_stages[stage])
@@ -1510,13 +1574,16 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
                     f'actual={actual_weighted:.9g}, '
                     f'expected={expected_weighted:.9g}',
                     flush=True)
-            if mismatch_count and first_difference is None:
+            if violations and first_difference is None:
                 first_difference = stage
         dist_print(
-            f' > First differing stage: {first_difference}',
+            f' > First differing stage: {first_difference} '
+            f'(round-off bound {kActivationTieUlps} ULP, abs floor '
+            f'{kActivationTailFloor:.3g})',
             once_in_node=True)
         assert first_difference is None, (
-            f'first native grouped-MM difference: {first_difference}')
+            'first native grouped-MM difference beyond the BF16 round-off '
+            f'bound: {first_difference}')
 
     def check_bf16_parity(fused_y: torch.Tensor, ref_y: torch.Tensor):
         report_forward_stage_parity(fused_y, ref_y)
