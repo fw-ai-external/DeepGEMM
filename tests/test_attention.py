@@ -246,24 +246,23 @@ def ref_paged_mqa_logits(q: torch.Tensor, kv_cache: torch.Tensor,
     context_lens = context_lens.tolist()
     for i in range(batch_size):
         context_len = context_lens[i]
-        q_offsets = torch.full((next_n, ), context_len, device='cuda', dtype=torch.int32) if use_2d_context_lens \
-            else torch.arange(context_len - next_n, context_len, device='cuda')
-        weight_slice = weights[i * next_n:(i + 1) * next_n, :].transpose(0, 1).contiguous()
+        if context_len == 0:
+            continue
+        weight_slice = weights[i * next_n:(i + 1) * next_n, :].transpose(0, 1).float()
 
-        num_blocks = (context_len + block_size - 1) // block_size
+        num_blocks = ceil_div(context_len, block_size)
         block_idxs = block_tables[i][:num_blocks]
-        kv_slice = kv_cache[block_idxs]                 # [num_blocks, block_size, kv_heads, dim]
-        kx = kv_slice.permute(2, 3, 0, 1).reshape(kv_slice.size(2), dim, -1)    # [kv_heads, dim, total_tokens]
-        qx = q[i].transpose(0, 1)                       # q[i]: [next_n, num_heads, dim] -> [num_heads, next_n, dim]
-        s = torch.matmul(qx, kx).to(logits.dtype)       # [num_heads, next_n, dim] @ [1, dim, total_tokens] -> [num_heads, next_n, total_tokens]
-
-        total_len = num_blocks * block_size
-        k_offsets = torch.arange(0, total_len, device=q.device)
-        mask = (k_offsets[None, :] < context_len) & (k_offsets[None, :] <= q_offsets[:, None])
-        s = torch.where(mask[None, :, :], s, float('-inf'))     # mask shape: [1, next_n, total_tokens]
-        s = torch.relu(s) * weight_slice[..., None]             # weight_slice: [num_heads, next_n] -> [num_heads, next_n, 1]
-        s = s.sum(dim=0)                                        # [next_n, total_tokens]
-        logits[i * next_n:(i + 1) * next_n, :total_len] = torch.where(k_offsets[None, :] <= q_offsets[:, None], s, float('-inf'))
+        kv_slice = kv_cache[block_idxs]
+        # The last page can extend past the logical output width. Only real tokens enter the reference.
+        kx = kv_slice.permute(2, 3, 0, 1).reshape(kv_slice.size(2), dim, -1)[..., :context_len].float()
+        qx = q[i].transpose(0, 1).float()
+        scores = torch.matmul(qx, kx)                          # [num_heads, next_n, context_len]
+        s = (scores.relu() * weight_slice[..., None]).sum(dim=0)
+        if not use_2d_context_lens:
+            q_offsets = torch.arange(context_len - next_n, context_len, device=q.device)
+            k_offsets = torch.arange(context_len, device=q.device)
+            s = s.masked_fill(k_offsets[None, :] > q_offsets[:, None], float('-inf'))
+        logits[i * next_n:(i + 1) * next_n, :context_len] = s
 
     return logits
 
@@ -831,18 +830,20 @@ def test_mqa_logits_entry_point_shapes():
     assert compressed.shape == (seq_len, max_seqlen_k) and compressed.dtype == upstream_dtype
     compressed_positional = deep_gemm.fp8_fp4_mqa_logits(
         q_in, kv_in, weights, starts, ends, max_seqlen_k)
-    assert_bitwise_equal(compressed_positional, compressed, 'positional int selects the #525 shape')
+    # Compressed rows do not define the columns beyond their individual spans.
+    compressed_valid = torch.arange(max_seqlen_k, device='cuda')[None, :] < spans[:, None]
+    assert_bitwise_equal(compressed_positional[compressed_valid], compressed[compressed_valid],
+                         'positional int selects the #525 shape')
     fork_compressed = deep_gemm.fp8_fp4_mqa_logits(
         q=q_in, kv=kv_in, weights=weights, cu_seq_len_k_start=starts, cu_seq_len_k_end=ends,
         clean_logits=False, max_seqlen_k=max_seqlen_k, logits_dtype=upstream_dtype)
-    assert_bitwise_equal(fork_compressed, compressed, '#525 shape vs fork shape')
-    # Row `i` has a valid span of `spans[i]` columns, so the compressed output only carries those columns.
-    compressed_valid = torch.arange(max_seqlen_k, device='cuda')[None, :] < spans[:, None]
+    assert_bitwise_equal(fork_compressed[compressed_valid], compressed[compressed_valid], '#525 shape vs fork shape')
     assert_check(calc_diff(compressed.float()[compressed_valid],
                            reference[:, :max_seqlen_k][compressed_valid]) < 1e-3)
 
     # Paged: #525's contract is the fork call with the architecture's dtype, on the fork's fixed 2D layout
-    batch_size, next_n, block_kv, num_blocks = 2, 8, 64, 8
+    # SM90's paged kernel only supports next_n of 1 or 2.
+    batch_size, next_n, block_kv, num_blocks = 2, (2 if arch_major == 9 else 8), 64, 8
     pages_per_row = num_blocks // batch_size
     q_paged = torch.randn((batch_size, next_n, num_heads, head_dim), device='cuda', dtype=torch.bfloat16)
     paged_weights = to_mqa_weights(torch.randn((batch_size * next_n, num_heads), device='cuda'), torch.float)
@@ -854,24 +855,24 @@ def test_mqa_logits_entry_point_shapes():
     block_table = (torch.arange(pages_per_row, dtype=torch.int, device='cuda')[None, :] +
                    torch.arange(batch_size, dtype=torch.int, device='cuda')[:, None] * pages_per_row)
     max_context_len = int(context_lens.max())
+    q_paged_fp8 = q_paged.to(torch.float8_e4m3fn)
     paged_kwargs = dict(
-        q=(q_paged.to(torch.float8_e4m3fn), None), kv_cache=fused_cache, weights=paged_weights,
+        q=(q_paged_fp8, None), kv_cache=fused_cache, weights=paged_weights,
         context_lens=context_lens_2d, block_table=block_table,
         schedule_meta=deep_gemm.get_paged_mqa_logits_metadata(context_lens_2d, block_kv, deep_gemm.get_num_sms()),
         max_context_len=max_context_len,
     )
     paged_default = deep_gemm.fp8_fp4_paged_mqa_logits(**paged_kwargs)
-    assert paged_default.dtype == torch.float32
+    assert paged_default.shape == (batch_size * next_n, max_context_len) and paged_default.dtype == torch.float32
     paged_upstream = deep_gemm.fp8_fp4_paged_mqa_logits(**paged_kwargs, logits_dtype=upstream_dtype)
-    assert paged_upstream.dtype == upstream_dtype
-    paged_reference = ref_paged_mqa_logits(q_paged.float(), kv_simulated, paged_weights, context_lens,
+    assert paged_upstream.shape == paged_default.shape and paged_upstream.dtype == upstream_dtype
+    paged_reference = ref_paged_mqa_logits(q_paged_fp8, kv_simulated, paged_weights, context_lens,
                                            block_table, max_context_len, True)
-    paged_valid = torch.isfinite(paged_reference)
-    assert_check(calc_diff(paged_default[paged_valid], paged_reference[paged_valid]) < 1e-3)
-    assert_check(calc_diff(paged_upstream.float()[paged_valid], paged_reference[paged_valid]) < 5e-3)
+    assert_check(calc_diff(paged_default, paged_reference) < 1e-3)
+    assert_check(calc_diff(paged_upstream.float(), paged_reference) < 5e-3)
     assert_bitwise_equal(
         deep_gemm.fp8_paged_mqa_logits(
-            q_paged.to(torch.float8_e4m3fn), fused_cache, paged_weights, context_lens_2d, block_table,
+            q_paged_fp8, fused_cache, paged_weights, context_lens_2d, block_table,
             paged_kwargs['schedule_meta'], max_context_len, clean_logits=False), paged_default,
         'fork fp8_paged_mqa_logits wrapper')
 
@@ -903,31 +904,34 @@ def test_mqa_logits_entry_point_shapes():
         varlen_weights = to_mqa_weights(torch.randn((total_tokens, num_heads), device='cuda'), torch.float)
         varlen_context_lens_2d = varlen_context_lens.view(-1, 1)
         varlen_max_context_len = int(varlen_context_lens.max())
+        q_varlen_fp8 = q_varlen.to(torch.float8_e4m3fn)
         varlen_kwargs = dict(
-            q=(q_varlen.to(torch.float8_e4m3fn), None), kv_cache=varlen_fused_cache, weights=varlen_weights,
+            q=(q_varlen_fp8, None), kv_cache=varlen_fused_cache, weights=varlen_weights,
             context_lens=varlen_context_lens_2d, block_table=varlen_block_table,
             schedule_meta=deep_gemm.get_paged_mqa_logits_metadata(
                 varlen_context_lens_2d, block_kv, deep_gemm.get_num_sms(), indices),
             max_context_len=varlen_max_context_len, indices=indices,
         )
         varlen_default = deep_gemm.fp8_fp4_paged_mqa_logits(**varlen_kwargs)
-        assert varlen_default.dtype == torch.float32
+        assert varlen_default.shape == (total_tokens, varlen_max_context_len) and varlen_default.dtype == torch.float32
         varlen_upstream = deep_gemm.fp8_fp4_paged_mqa_logits(**varlen_kwargs, logits_dtype=upstream_dtype)
-        assert varlen_upstream.dtype == upstream_dtype
+        assert varlen_upstream.shape == varlen_default.shape and varlen_upstream.dtype == upstream_dtype
         varlen_reference = ref_paged_mqa_logits(
-            q_varlen.float(), varlen_kv_simulated, varlen_weights, varlen_context_lens,
+            q_varlen_fp8, varlen_kv_simulated, varlen_weights, varlen_context_lens,
             varlen_block_table, varlen_max_context_len, True)
-        varlen_valid = torch.isfinite(varlen_reference)
+        varlen_valid = torch.arange(varlen_max_context_len, device='cuda')[None, :] < varlen_context_lens_2d
+        assert_check(torch.equal(varlen_reference == float('-inf'), ~varlen_valid))
         assert_check(calc_diff(varlen_default[varlen_valid], varlen_reference[varlen_valid]) < 1e-3)
         assert_check(calc_diff(varlen_upstream.float()[varlen_valid], varlen_reference[varlen_valid]) < 5e-3)
         assert_bitwise_equal(
             deep_gemm.fp8_paged_mqa_logits(
-                q_varlen.to(torch.float8_e4m3fn), varlen_fused_cache, varlen_weights,
+                q_varlen_fp8, varlen_fused_cache, varlen_weights,
                 varlen_context_lens_2d, varlen_block_table, varlen_kwargs['schedule_meta'],
-                varlen_max_context_len, clean_logits=False, indices=indices), varlen_default,
+                varlen_max_context_len, clean_logits=False, indices=indices)[varlen_valid], varlen_default[varlen_valid],
             'fork indexed fp8_paged_mqa_logits wrapper')
 
-    print(f' > entry-point shapes ({dtype_tag(upstream_dtype)} #525 vs FP32 fork): prefill, fixed and indexed '
+    paged_coverage = 'fixed and indexed' if arch_major == 10 else 'fixed'
+    print(f' > entry-point shapes ({dtype_tag(upstream_dtype)} #525 vs FP32 fork): prefill, {paged_coverage} '
           f'paged OK, dense diff {calc_diff(dense.masked_fill(~valid, 0), reference.masked_fill(~valid, 0)):.1e}')
 
 
