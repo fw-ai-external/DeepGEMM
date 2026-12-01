@@ -1411,13 +1411,21 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
         name: str,
         actual: torch.Tensor,
         expected: torch.Tensor,
+        *,
+        exact: bool = False,
     ) -> int:
-        """Count elements outside the documented fast-math round-off bound."""
+        """Count elements outside the documented round-off bound.
+
+        `exact` marks a stage whose arithmetic matches the reference exactly
+        (the first grouped GEMM: no activation, no route-weight multiply, so
+        the reference covers it bitwise). Those stages never take the
+        fast-math allowance.
+        """
         mismatch = actual != expected
         mismatch_count = int(mismatch.sum().item())
         if not mismatch_count:
             return 0
-        if not args.fast_math:
+        if exact or not args.fast_math:
             # The non-fast-math activation is expression-for-expression the
             # aten.silu expression, so exact parity is still required.
             return mismatch_count
@@ -1511,7 +1519,10 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
             violations = bf16_parity_violations(
                 f'Stage {stage}',
                 actual_stages[stage],
-                reference_stages[stage])
+                reference_stages[stage],
+                # w13 is a plain grouped GEMM against the same reference
+                # GEMM: it must stay bitwise in every bf16 case.
+                exact=stage == 'w13')
             if stage == 'h' and mismatch_count:
                 mismatch = (
                     actual_stages[stage] != reference_stages[stage])
@@ -2050,11 +2061,14 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
             finite = torch.isfinite(actual.float())
             if not finite.all():
                 nonfinite = (~finite).nonzero()
-                dist_print(
+                # Plain print: only this rank has nonfinite values, so a
+                # dist_print here would add an unmatched dist.barrier and
+                # desynchronize the ranks before the next cross-rank kernel.
+                print(
                     f' > rank {rank_idx} {name}: '
                     f'nonfinite={nonfinite.size(0)}, '
                     f'first={nonfinite[:12].tolist()}',
-                    once_in_node=False)
+                    flush=True)
             assert finite.all(), name
             if actual.dtype == torch.bfloat16:
                 mismatch_count = report_bf16_parity(
@@ -2074,11 +2088,13 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
                 if mismatch_count:
                     first = (actual != expected).nonzero()[0]
                     index = tuple(first.tolist())
-                    dist_print(
-                        f' > {name}: first={index}, '
+                    # Plain print: `mismatch_count` is rank-local, so a
+                    # dist_print would barrier only on the ranks that differ.
+                    print(
+                        f' > rank {rank_idx} {name}: first={index}, '
                         f'actual={float(actual[index]):.9g}, '
                         f'expected={float(expected[index]):.9g}',
-                        once_in_node=True)
+                        flush=True)
             # [gate] LOCAL ONLY: keep barrier counts symmetric across ranks.
             # The upstream guard calls dist_print (an implicit dist.barrier)
             # only on ranks whose local mismatch_count is nonzero; when ranks
