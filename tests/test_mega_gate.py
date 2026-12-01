@@ -422,7 +422,7 @@ def test_mega_gate_sigmoid() -> None:
 @test_filter(lambda: get_arch_major() == 10)
 def test_mega_gate_config_query() -> None:
     # Fireworks' packed sigmoid router compares its own split-K against this query, so it must report the same
-    # heuristic the launch uses: whole K splits, at least one token block, and a bounded gate warpgroup count.
+    # heuristic the launch uses: whole K splits, at least one token block, and gate warps that fit one CTA.
     keys = {'block_tokens', 'num_mma_ctas', 'num_split_k', 'num_expert_groups', 'num_gate_warpgroups', 'num_sms'}
     for num_tokens, hidden, num_routed_experts, num_topk in ((1, 4096, 128, 8), (65, 4096, 128, 8),
                                                              (512, 1664, 384, 6), (8192, 7168, 256, 6)):
@@ -433,7 +433,9 @@ def test_mega_gate_config_query() -> None:
         # K is split into `num_split_k` whole BLOCK_K chunks
         assert hidden % (config['num_split_k'] * 64) == 0
         assert config['num_expert_groups'] * 128 <= num_routed_experts + 127
-        assert 1 <= config['num_gate_warpgroups'] <= 4
+        # The gate warps share the 1024-thread CTA with the 4 non-epilogue warps (128 threads), so at most
+        # 7 whole warpgroups (128 + 7 * 128 == 1024), the heuristics' kNumMaxGateWarpgroups used as blockDim
+        assert 1 <= config['num_gate_warpgroups'] <= 7
         assert 0 < config['num_sms'] <= deep_gemm.get_num_sms()
         assert deep_gemm.get_bf16_mega_gate_config(
             num_tokens, hidden, num_routed_experts, num_topk) == config
