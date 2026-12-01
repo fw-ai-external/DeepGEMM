@@ -495,31 +495,35 @@ def test_mega_mhc_shifted_capped() -> None:
     assert deep_gemm.mega_mhc_supports_graph_replay is True
     previous_sms = deep_gemm.get_num_sms()
     full_sms = torch.cuda.get_device_properties(torch.cuda.current_device()).multi_processor_count
-    # Use an odd grid smaller than the split count to force multiple producer waves.
-    cap = min(7, full_sms - 1)
-    assert cap > 0
+    # A one-CTA graph and an odd-sized grid both force multiple producer waves.
+    # Interleaving them on one stream also exercises retirement with different grid sizes.
+    odd_cap = min(7, full_sms - 1)
+    assert odd_cap > 1
     stream = torch.cuda.Stream()
     cases = []
     try:
-        deep_gemm.set_num_sms(cap)
         stream.wait_stream(torch.cuda.current_stream())
         with torch.cuda.stream(stream):
-            for tokens, hidden, layout in ((65, 4096, 'bf16'), (129, 7168, 'extra')):
+            for cap, tokens, hidden, layout in ((1, 65, 4096, "bf16"), (odd_cap, 129, 7168, "extra")):
+                deep_gemm.set_num_sms(cap)
                 inputs, _ = make_inputs(tokens, hidden, 3030)
                 eager_outputs = make_outputs(inputs, layout)
-                shared_sf_block_m = eager_outputs.get('shared_sf_block_m', 0)
+                shared_sf_block_m = eager_outputs.get("shared_sf_block_m", 0)
                 reference = mhc_reference(**inputs, sf_layout=layout, shared_sf_block_m=shared_sf_block_m)
                 run_mega_mhc(inputs, eager_outputs)
-                check_correctness(logical_outputs(eager_outputs), logical_outputs(reference, shared_sf_block_m),
-                                  ('capped shifted', cap, tokens, layout))
+                check_correctness(
+                    logical_outputs(eager_outputs),
+                    logical_outputs(reference, shared_sf_block_m),
+                    ("capped shifted", cap, tokens, layout),
+                )
 
                 graph_outputs = make_outputs(inputs, layout)
-                overrides = {'y_bf16': None} if layout == 'extra' else {}
+                overrides = {"y_bf16": None} if layout == "extra" else {}
                 names = logical_outputs(graph_outputs).keys() - overrides.keys()
-                x_versions = (inputs['x'].clone(), -inputs['x'])
+                x_versions = (inputs["x"].clone(), -inputs["x"])
                 expected = []
                 for x in x_versions:
-                    inputs['x'].copy_(x)
+                    inputs["x"].copy_(x)
                     run_mega_mhc(inputs, eager_outputs)
                     actual = logical_outputs(eager_outputs)
                     expected.append({name: actual[name].clone() for name in names})
@@ -532,18 +536,23 @@ def test_mega_mhc_shifted_capped() -> None:
 
             # Replay must use the recorded cap, not the current host-side setting.
             deep_gemm.set_num_sms(full_sms)
+            normal_inputs, _ = make_inputs(65, 4096, 3031)
+            normal_inputs["shifted_prev_mix"] = None
+            normal_outputs = make_outputs(normal_inputs, "bf16")
             replay_outputs = []
             for replay_idx in range(8):
+                # Normal clears its own grid-tagged barriers on the same stream.
+                run_mega_mhc(normal_inputs, normal_outputs)
                 version = replay_idx % 2
                 for graph, inputs, outputs, names, x_versions, expected in reversed(cases):
-                    inputs['x'].copy_(x_versions[version])
+                    inputs["x"].copy_(x_versions[version])
                     graph.replay()
                     actual = logical_outputs(outputs)
                     replay_outputs.append(({name: actual[name].clone() for name in names}, expected[version]))
         stream.synchronize()
         for replay_idx, (actual, expected) in enumerate(replay_outputs):
             for name, tensor in actual.items():
-                assert_bitwise_equal(tensor, expected[name], f'Capped Shifted replay {replay_idx}: {name}')
+                assert_bitwise_equal(tensor, expected[name], f"Capped Shifted replay {replay_idx}: {name}")
     finally:
         deep_gemm.set_num_sms(previous_sms)
 

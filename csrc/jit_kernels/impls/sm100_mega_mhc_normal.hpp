@@ -27,13 +27,15 @@ static uint32_t get_num_splits(uint32_t num_m_blocks, uint32_t hidden, uint32_t 
     return math::ceil_div(num_k_blocks, math::ceil_div(num_k_blocks, max_num_splits));
 }
 
-static torch::Tensor get_split_barriers(const torch::TensorOptions& options) {
+static torch::Tensor get_split_barriers(const torch::TensorOptions& options, const bool is_shifted) {
     const auto stream = at::cuda::getCurrentCUDAStream();
     DG_HOST_ASSERT(options.device() == stream.device());
     static std::mutex mutex;
-    static std::unordered_map<c10::cuda::CUDAStream, torch::Tensor> split_barriers_by_stream;
+    // Normal's per-call clear and grid tags must not overwrite Shifted's epochs.
+    static std::unordered_map<c10::cuda::CUDAStream, torch::Tensor> normal_barriers_by_stream;
+    static std::unordered_map<c10::cuda::CUDAStream, torch::Tensor> shifted_barriers_by_stream;
     const std::lock_guard lock(mutex);
-    auto& split_barriers = split_barriers_by_stream[stream];
+    auto& split_barriers = (is_shifted ? shifted_barriers_by_stream : normal_barriers_by_stream)[stream];
     if (not split_barriers.defined()) {
         DG_HOST_ASSERT(c10::cuda::currentStreamCaptureStatusMayInitCtx() == c10::cuda::CaptureStatus::None);
         split_barriers = torch::zeros(
@@ -72,7 +74,7 @@ static void sm100_mega_mhc_legacy(
     const auto y_bf16_storage = needs_bf16_scratch ? scratch.narrow(0, num_scratch_bytes, num_bf16_scratch_bytes).
                                                      view(torch::kBFloat16).view({num_tokens, hidden})
                                                    : y_bf16.value_or(x);
-    const auto split_barriers = get_split_barriers(x.options());
+    const auto split_barriers = get_split_barriers(x.options(), is_shifted);
 
     const auto make_hidden_tma_desc = [&](const torch::Tensor& tensor) {
         return make_tma_2d_desc(tensor, hidden, num_tokens, mhc_layout::BLOCK_K, mhc_layout::BLOCK_M,
@@ -165,9 +167,10 @@ static void __instantiate_kernel() {{
         norm_args.y_fp8 != nullptr,
         shared_sf_block_m, is_shifted));
 
-    // %gridid repeats on graph replay. This stream-ordered reset matches the
-    // serving patch; cudaGridDependencySynchronize orders it even with PDL.
-    split_barriers.narrow(1, 0, num_m_blocks).zero_();
+    // Normal still uses %gridid, which repeats on graph replay. Capped Shifted
+    // has its own barrier buffer and advances its epoch in the kernel.
+    if (not is_shifted)
+        split_barriers.narrow(1, 0, num_m_blocks).zero_();
     jit->launch(
         kernel, {
             .num_smem_bytes = smem_size,

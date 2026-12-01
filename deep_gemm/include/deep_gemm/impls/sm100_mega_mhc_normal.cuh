@@ -167,7 +167,7 @@ CUTLASS_GLOBAL void __launch_bounds__(kNumThreads, 1)
     cudaGridDependencySynchronize();
     if (warp_idx == kFirstPostWGIdx * kNumWarpsPerWG + 1 and cute::elect_one_sync()) {
         for (uint32_t m_block_idx = blockIdx.x; m_block_idx < num_m_blocks; m_block_idx += kNumSMs)
-            sched::mega_mhc_normal::Mix::init(gmem_split_barriers, m_block_idx);
+            sched::mega_mhc_normal::Mix<kIsShifted>::init(gmem_split_barriers, m_block_idx);
     }
     if constexpr (kIsShifted) {
         if (warp_idx == kFirstPostWGIdx * kNumWarpsPerWG and cute::elect_one_sync()) {
@@ -577,7 +577,7 @@ CUTLASS_GLOBAL void __launch_bounds__(kNumThreads, 1)
         for (uint32_t task_idx = blockIdx.x, task_phase = 0; task_idx < num_tasks; task_idx += kNumSMs, task_phase ^= 1u) {
             const uint32_t m_block_idx = task_idx / kNumSplits;
             if (warp_idx_in_wg == 0)
-                sched::mega_mhc_normal::Mix::wait_init<kNumSplits>(gmem_split_barriers, m_block_idx);
+                sched::mega_mhc_normal::Mix<kIsShifted>::template wait_init<kNumSplits>(gmem_split_barriers, m_block_idx);
 
             const uint32_t token_indices[kNumTokenRowsPerLane] = {m_block_idx * BLOCK_M + row_indices[0],
                                                                   m_block_idx * BLOCK_M + row_indices[1]};
@@ -647,7 +647,7 @@ CUTLASS_GLOBAL void __launch_bounds__(kNumThreads, 1)
             if (warp_idx_in_wg == 0) {
                 smem.mix_arrival_barrier.wait(task_phase);
                 if (cute::elect_one_sync())
-                    sched::mega_mhc_normal::Mix::arrive<kNumSplits>(gmem_split_barriers, m_block_idx);
+                    sched::mega_mhc_normal::Mix<kIsShifted>::template arrive<kNumSplits>(gmem_split_barriers, m_block_idx);
             }
         }
     } else if (warp_idx < kNormWGIdx * kNumWarpsPerWG) {
@@ -691,6 +691,10 @@ CUTLASS_GLOBAL void __launch_bounds__(kNumThreads, 1)
     __syncthreads();
     if (warp_idx == 3)
         Allocator().free(tmem_base, kNumTmemCols);
+    if constexpr (kIsShifted) {
+        if (threadIdx.x == 0)
+            sched::mega_mhc_normal::Epoch::retire(gmem_split_barriers, gridDim.x);
+    }
 #else
     if (blockIdx.x == 0 and threadIdx.x == 0)
         DG_DEVICE_ASSERT(false and "This kernel only supports sm_100f");

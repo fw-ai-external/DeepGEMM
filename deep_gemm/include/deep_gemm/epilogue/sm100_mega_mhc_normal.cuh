@@ -19,7 +19,7 @@ CUTLASS_DEVICE float run_mix_task(const Workspace<kNumSplits>& workspace, uint64
                                   const uint32_t& token_idx, const uint32_t& lane_idx) {
     const uint32_t m_block_idx = token_idx / BLOCK_M;
     const uint32_t row_idx = token_idx % BLOCK_M;
-    sched::mega_mhc_normal::Mix::wait<kNumSplits>(gmem_split_barriers, m_block_idx);
+    sched::mega_mhc_normal::Mix<kIsShifted>::template wait<kNumSplits>(gmem_split_barriers, m_block_idx);
 
     // Reduce HC norm statistics and GEMM outputs across the split tasks.
     const bool is_hc_output_lane = lane_idx < kNumHCOutputs;
