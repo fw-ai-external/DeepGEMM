@@ -42,6 +42,7 @@ template <
     bool kSaveDownUnweighted,
     bool kSaveX,
     uint32_t kSideLoraRank,
+    bool kPackedUpGate = false,
     uint32_t L1_SHAPE_N = kIntermediateHidden * 2,
     uint32_t L1_SHAPE_K = kHidden,
     uint32_t L2_SHAPE_N = kHidden,
@@ -1245,8 +1246,32 @@ sm100_bf16_mega_moe_side_lora_forward_impl(void* y,
                             shared_storage.full_barriers[stage_idx].arrive(0u);
                     }
                 } else if (cute::elect_one_sync()) {
-                    tma::copy<BLOCK_K, LOAD_BLOCK_N, kSwizzleBMode, b_dtype_t>(
-                        current_tensor_map_b_ptr, &shared_storage.full_barriers[stage_idx], shared_storage.smem_b[stage_idx], k_idx, n_idx, 2);
+                    if (kPackedUpGate && block_phase == sched::SideLoraBlockPhase::Linear1) {
+                        static_assert(LOAD_BLOCK_N % 16 == 0);
+                        const uint32_t expert_start = local_expert_idx * L1_SHAPE_N;
+                        const uint32_t tile_start = n_idx - expert_start;
+                        constexpr uint32_t kAtomK =
+                            tma::get_inner_block_atom_size<BLOCK_K, kSwizzleBMode, 1, b_dtype_t>();
+                        #pragma unroll
+                        for (uint32_t atom = 0; atom < BLOCK_K / kAtomK; ++atom) {
+                            #pragma unroll
+                            for (uint32_t row = 0; row < LOAD_BLOCK_N; row += 16) {
+                                const uint32_t up_row = expert_start + (tile_start + row) / 2;
+                                auto* dst = shared_storage.smem_b[stage_idx] +
+                                    atom * LOAD_BLOCK_N * kAtomK + row * kAtomK;
+                                tma::copy<kAtomK, 8, kSwizzleBMode, b_dtype_t>(
+                                    &tensor_map_l1_weights, &shared_storage.full_barriers[stage_idx],
+                                    dst, k_idx + atom * kAtomK, up_row + kIntermediateHidden, 2);
+                                tma::copy<kAtomK, 8, kSwizzleBMode, b_dtype_t>(
+                                    &tensor_map_l1_weights, &shared_storage.full_barriers[stage_idx],
+                                    dst + 8 * kAtomK, k_idx + atom * kAtomK, up_row, 2);
+                            }
+                        }
+                    } else {
+                        tma::copy<BLOCK_K, LOAD_BLOCK_N, kSwizzleBMode, b_dtype_t>(
+                            current_tensor_map_b_ptr, &shared_storage.full_barriers[stage_idx],
+                            shared_storage.smem_b[stage_idx], k_idx, n_idx, 2);
+                    }
                     if (is_leader_cta) {
                         shared_storage.full_barriers[stage_idx].arrive_and_expect_tx(sizeof(shared_storage.smem_b[0]) * 2);
                     } else {

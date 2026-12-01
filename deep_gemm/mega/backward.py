@@ -1192,9 +1192,9 @@ def bf16_mega_moe_side_lora_backward(
     """
     route_weight_mode = RouteWeightMode(route_weight_mode)
     combine_order_mode = CombineOrderMode(combine_order_mode)
-    if route_weight_mode is RouteWeightMode.POST_DOWN:
-        raise NotImplementedError(
-            "BF16 side-LoRA backward currently supports pre_down routing only")
+    post_down = route_weight_mode is RouteWeightMode.POST_DOWN
+    if post_down and sym_buffer.group.size() != 1:
+        raise NotImplementedError("BF16 side-LoRA post_down backward requires EP1")
     if len(side_lora) != 6 or side_lora[0].size(0) != 128:
         raise ValueError("side_lora must be a rank-128 transformed tuple")
     if direct_remote_grad_x is None:
@@ -1234,12 +1234,14 @@ def bf16_mega_moe_side_lora_backward(
             num_grid_states, dtype=torch.int32, device=gate_up_output.device)
     if expert_psum_rows is None:
         expert_psum_rows = padded_expert_counts.cumsum(0).to(torch.int32)
+    # Post-down uses raw dy for dRoute and weighted dy for W2 and B2.
+    grad_y_unweighted = torch.empty_like(grad_ye) if post_down else grad_ye
     # Publish and pull grad-y/x/route metadata before the rank shrink. The
     # following persistent specialization is told that dispatch is complete,
     # so it does not repeat communication. This is a native CUDA prelude; no
     # framework GEMM participates in the production backward.
     _C.bf16_mega_moe_backward_post_down_prelude_v2(
-        grad_ye, grad_ye, x_pool, route_weights, grad_route,
+        grad_y_unweighted, grad_ye, x_pool, route_weights, grad_route,
         saved_down_unweighted, expert_counts,
         sym_buffer.backward_grad_y, sym_buffer.x,
         sym_buffer.topk_weights, sym_buffer.backward_grad_route,
@@ -1247,6 +1249,18 @@ def bf16_mega_moe_side_lora_backward(
         sym_buffer.group.rank(), sym_buffer.num_topk, block_m,
         combine_order_mode.value, True, False, False, True, True,
         False, saved_x_pool is not None, 256)
+    if post_down:
+        # The weighted-only specialization reads the already dispatched
+        # dy and route weights. It does not populate the unweighted plane.
+        _C.bf16_mega_moe_backward_post_down_prelude_v2(
+            grad_y_unweighted, grad_ye, x_pool, route_weights, grad_route,
+            saved_down_unweighted, expert_counts,
+            sym_buffer.backward_grad_y, sym_buffer.x,
+            sym_buffer.topk_weights, sym_buffer.backward_grad_route,
+            sym_buffer.token_src_metadata, sym_buffer.handle.buffer_ptrs,
+            sym_buffer.group.rank(), sym_buffer.num_topk, block_m,
+            combine_order_mode.value, False, False, True, False, False,
+            False, True, 256)
     kernel_trace_hook = _BF16_BACKWARD_KERNEL_TRACE_HOOK
     kernel_trace = None
     trace_clock_rate_khz = 0.0
@@ -1259,7 +1273,7 @@ def bf16_mega_moe_side_lora_backward(
         )
     _C.bf16_mega_moe_side_lora_backward(
         gate_up_output, grad_h, grad_gate_up, h_act, h_weighted,
-        x_pool, grad_x_pool, grad_route, grad_ye, grad_ye,
+        x_pool, grad_x_pool, grad_route, grad_ye, grad_y_unweighted,
         route_weights, w2_weights, w13_weights, expert_counts,
         grid_sync_counter, float(activation_limit), activation,
         bool(fast_math), route_weight_mode.value,

@@ -5663,9 +5663,7 @@ sm100_bf16_mega_moe_side_lora_backward_wave_impl(
             }
         }
 
-        if constexpr (
-            kBF16Mode &&
-            kRouteWeightMode == RouteWeightMode::PreDown) {
+        if constexpr (kBF16Mode) {
             // W13 dgrad consumes the forward-format 8-row [gate, up]
             // interleave above.  Once every CTA has drained those reads,
             // publish the two canonical activation-gradient planes directly

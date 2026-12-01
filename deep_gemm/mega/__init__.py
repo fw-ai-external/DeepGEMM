@@ -513,7 +513,8 @@ def bf16_mega_moe(y: torch.Tensor,
                   shared_l2_weights: Optional[torch.Tensor] = None,
                   situ_beta: float = 4.0,
                   situ_linear_beta: Optional[float] = None,
-                  l1_up_weights: Optional[torch.Tensor] = None):
+                  l1_up_weights: Optional[torch.Tensor] = None,
+                  *, packed_up_gate: bool = False):
     """Run BF16 MegaMoE with an explicit route-weight boundary.
 
     ``y`` is BF16 by default. An explicitly supplied FP32 output is supported
@@ -616,6 +617,7 @@ def bf16_mega_moe(y: torch.Tensor,
         shared_l1_weights, shared_l2_weights,
         **situ_kwargs,
         **weight_kwargs,
+        **({"packed_up_gate": True} if packed_up_gate else {}),
         **_scoped_num_sms_kwargs(sym_buffer),
     )
 
@@ -645,7 +647,8 @@ def bf16_mega_moe_side_lora(y: torch.Tensor,
                   side_lora_scale: float = 1.0,
                   side_lora_scratch: Optional[
                       Tuple[torch.Tensor, torch.Tensor,
-                            torch.Tensor]] = None):
+                            torch.Tensor]] = None,
+                  *, packed_up_gate: bool = False):
     """Run the dedicated native rank-128 BF16 side-LoRA MegaMoE kernel.
 
     The optional stage saves expose unweighted/weighted activation and W2
@@ -759,4 +762,5 @@ def bf16_mega_moe_side_lora(y: torch.Tensor,
         saved_x,
         *side_lora_args,
         float(side_lora_scale),
+        packed_up_gate,
     )
