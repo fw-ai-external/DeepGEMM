@@ -12,7 +12,7 @@ common=(
   --correctness-only
 )
 
-# Canonical, versioned legacy PRE_DOWN bit-pattern regression.
+# Canonical PRE_DOWN bit-pattern regression with route-keyed W2 inputs.
 python "${common[@]}" \
   --mma-type fp8xfp4 \
   --num-processes 1 \

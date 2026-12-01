@@ -663,9 +663,26 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
         explicit_y: torch.Tensor,
         stats_before: torch.Tensor,
     ) -> None:
-        """Default and explicit PRE_DOWN must preserve every legacy bit."""
-        explicit_l2_acts = buffer.l2_acts.clone()
-        explicit_l2_acts_sf = buffer.l2_acts_sf.clone()
+        """Compare default and explicit PRE_DOWN on defined, logical values."""
+        def snapshot_w2_inputs():
+            # The W2 ring is scratch: after wrap, earlier logical rows have
+            # been overwritten, possibly by different routes in each launch.
+            if local_padded_pool_rows > buffer.num_ring_tokens:
+                return None
+            rows = active_pool_route_rows()
+            scale_rows = active_pool_scale_rows()
+            # Dispatch atomics assign slots within each expert in arrival
+            # order. Use the source rank/token/top-k slot as the stable key.
+            rank, token, slot = buffer.token_src_metadata[rows].long().unbind(dim=1)
+            keys = (rank * buffer.num_max_tokens_per_rank + token) * num_topk + slot
+            order = keys.argsort()
+            return (
+                keys[order],
+                buffer.l2_acts.view(torch.uint8)[rows[order]],
+                buffer.l2_acts_sf[scale_rows[order]],
+            )
+
+        explicit_w2 = snapshot_w2_inputs()
         explicit_stats = (
             cumulative_local_expert_recv_stats_fused.clone())
         if args.check_predown_golden:
@@ -686,22 +703,27 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
                     .view(torch.uint8).numpy().tobytes())
                 return hashlib.sha256(payload).hexdigest()
 
-            active_rows = active_pool_route_rows()
+            assert explicit_w2 is not None, 'PRE_DOWN golden requires a non-wrapping W2 ring'
             actual = {
                 'y': digest(explicit_y),
-                'l2_acts': digest(explicit_l2_acts[active_rows]),
+                'l2_acts': digest(explicit_w2[1]),
+                'l2_acts_sf': digest(explicit_w2[2]),
             }
             expected = {
-                # Canonical pre-POST_DOWN MXFP4 contract on SM100.
+                # SM100 PRE_DOWN with round-to-nearest-even FP4 weights.
+                # The legacy hashes used round-down ties in the input fixture.
                 'y': (
-                    'cba343d11238766747367c6b3f285cb7a495f269'
-                    'cd4491bb4fb76c7e22ea4522'),
+                    '6270e70f32b9294095bd03aebd2dfb6fc79fc857'
+                    'e3bad08ca378dbc9901ac96f'),
                 'l2_acts': (
-                    '49d8335ec6159bd3b1fa009ea1590c22dc9df0f54'
-                    'f04a962d3a4f6c86aff57b3'),
+                    '478411dda233f298b5ea42c065542eaa4254c707'
+                    '625cc6aeea391126684f82dc'),
+                'l2_acts_sf': (
+                    '652cec5a5ffa28bf32710a2ed4c5c0e30accc098'
+                    '9c1641df8d8365113e139f64'),
             }
             assert actual == expected, (
-                'PRE_DOWN no longer matches the legacy golden: '
+                'PRE_DOWN no longer matches the canonical golden: '
                 f'{actual}')
         cumulative_local_expert_recv_stats_fused.copy_(
             stats_before)
@@ -720,14 +742,20 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
             activation=args.activation,
             activation_clamp=args.activation_clamp,
             fast_math=bool(args.fast_math),
-            saved_l1_preact=saved_l1_preact)
+            saved_l1_preact=saved_l1_preact,
+            saved_l1_acts=saved_l1_acts,
+            saved_l1_acts_sf=saved_l1_acts_sf,
+            num_config_tokens=num_config_tokens)
         assert torch.equal(default_y, explicit_y), (
             'explicit PRE_DOWN changed the legacy final output')
-        assert torch.equal(
-            buffer.l2_acts, explicit_l2_acts), (
+        default_w2 = snapshot_w2_inputs()
+        if explicit_w2 is not None:
+            assert default_w2 is not None
+            assert torch.equal(default_w2[0], explicit_w2[0]), (
+                'explicit PRE_DOWN changed the routed rows')
+            assert torch.equal(default_w2[1], explicit_w2[1]), (
                 'explicit PRE_DOWN changed quantized W2 inputs')
-        assert torch.equal(
-            buffer.l2_acts_sf, explicit_l2_acts_sf), (
+            assert torch.equal(default_w2[2], explicit_w2[2]), (
                 'explicit PRE_DOWN changed W2 input scales')
         assert torch.equal(
             cumulative_local_expert_recv_stats_fused,
@@ -3038,7 +3066,10 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
     ):
         create_inputs()
         cumulative_local_expert_recv_stats_fused.zero_()
+        stats_before = cumulative_local_expert_recv_stats_fused.clone()
         full_inference_y, _ = run_fused()
+        if num_ranks > 1:
+            check_fp8_fp4_predown_regression(full_inference_y, stats_before)
         cumulative_local_expert_recv_stats_fused.zero_()
         legacy_buffer_y, _ = run_fused(legacy_forward_buffer)
         assert torch.equal(full_inference_y, legacy_buffer_y)
