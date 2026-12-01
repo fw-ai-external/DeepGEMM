@@ -4792,6 +4792,9 @@ sm100_fp8_fp4_mega_moe_backward_wave_impl_body(
                 __syncthreads();
                 const uint32_t total_route_rows =
                     route_control[0];
+                // route_lane_sums aliases route_control. Every warp must
+                // read the row count before any warp overwrites the scratch.
+                __syncthreads();
                 const uint32_t route_output_pow2 =
                     total_route_rows > 0
                     ? 1u << (31 - __clz(
@@ -4810,8 +4813,13 @@ sm100_fp8_fp4_mega_moe_backward_wave_impl_body(
                     cute::min(
                         kRouteInputPow2,
                         512u / route_block_height);
+                // Barrier 0 is reserved for CTA-wide synchronization. Use
+                // only IDs 1–15 for multi-warp groups, including when there
+                // are 16 physical groups of 64 threads in the CTA.
                 const uint32_t num_route_groups_per_cta =
-                    kNumThreads / route_group_threads;
+                    route_group_threads > 32
+                    ? cute::min(kNumThreads / route_group_threads, 15u)
+                    : kNumThreads / route_group_threads;
                 const uint32_t route_group_idx =
                     threadIdx.x / route_group_threads;
                 const uint32_t route_group_lane_idx =
@@ -4832,7 +4840,8 @@ sm100_fp8_fp4_mega_moe_backward_wave_impl_body(
                         static_cast<uint32_t>(
                             __ldg(expert_counts + expert_idx));
                     for (uint32_t token_idx = global_route_group;
-                         token_idx < num_tokens;
+                         route_group_idx < num_route_groups_per_cta &&
+                             token_idx < num_tokens;
                          token_idx += num_route_groups) {
                         const uint32_t pool_row =
                             route_pool_block_offset * BLOCK_M +
@@ -4954,7 +4963,7 @@ sm100_fp8_fp4_mega_moe_backward_wave_impl_body(
                             }
                             ptx::sync_aligned(
                                 kTritonRouteThreads,
-                                route_group_idx);
+                                route_group_idx + 1);
 
                             // Triton loads the power-of-two set of warp
                             // partials into the first warp and reduces it with
@@ -5080,7 +5089,7 @@ sm100_fp8_fp4_mega_moe_backward_wave_impl_body(
                                      offset >>= 1) {
                                     ptx::sync_aligned(
                                         route_group_threads,
-                                        route_group_idx);
+                                        route_group_idx + 1);
                                     if (route_group_lane_idx <
                                         offset) {
                                         grad_route =
@@ -5130,7 +5139,7 @@ sm100_fp8_fp4_mega_moe_backward_wave_impl_body(
                         if (route_group_threads > 32) {
                             ptx::sync_aligned(
                                 route_group_threads,
-                                route_group_idx);
+                                route_group_idx + 1);
                         } else {
                             __syncwarp();
                         }
