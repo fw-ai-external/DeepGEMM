@@ -463,7 +463,8 @@ template <
     bool kXPrepared = false,
     uint32_t kRoutePreludeThreads = 256,
     bool kSkipUnweightedPadding = false,
-    bool kPublishDyBlocks = false>
+    bool kPublishDyBlocks = false,
+    bool kSpreadRouteRows = false>
 __device__ __forceinline__ void
 sm100_bf16_mega_moe_backward_post_down_prelude_impl(
     const int* expert_counts,
@@ -489,6 +490,13 @@ sm100_bf16_mega_moe_backward_post_down_prelude_impl(
     // Preserve the original serial launch. Only the PDL producer uses
     // the smaller CTA and explicit register reservation.
     constexpr uint32_t kNumThreads = kPublishDyBlocks ? 512 : 1024;
+    DG_STATIC_ASSERT(
+        !kSpreadRouteRows ||
+            (kHidden == 2048 && kNumExperts == 64 && kNumRanks == 4 &&
+             kCombineOrderMode == CombineOrderMode::FixedTopK &&
+             kDoReverseDispatch && kComputeRouteDot && kWriteWeighted &&
+             !kPublishDyBlocks && !kBarrierOnly),
+        "Route-row spreading requires the Qwen EP4 FixedTopK prelude");
     DG_STATIC_ASSERT(!kPublishDyBlocks || kRoutePreludeThreads == 256,
                      "The resource-rebalance producer requires 256 lanes per row");
     constexpr bool kFourRowProducer = kPublishDyBlocks &&
@@ -627,6 +635,10 @@ sm100_bf16_mega_moe_backward_post_down_prelude_impl(
     }
     __syncthreads();
     const uint32_t total_route_rows = route_control[0];
+    if constexpr (kSpreadRouteRows) {
+        // The FixedTopK reduction reuses route_control as lane scratch.
+        __syncthreads();
+    }
     const uint32_t route_output_pow2 =
         total_route_rows > 0
         ? 1u << (31 - __clz(total_route_rows))
@@ -658,9 +670,10 @@ sm100_bf16_mega_moe_backward_post_down_prelude_impl(
     const uint32_t num_route_groups =
         kNumSMs * num_route_groups_per_cta;
     uint32_t route_pool_block_offset = 0;
-    // Spread EP6 expert remainders over row groups.
-    // Every row retains its original arithmetic and readiness block.
-    constexpr bool kRotateRouteGroups = kPublishDyBlocks && kNumRanks == 6;
+    // Spread expert remainders over row groups. Every row retains its
+    // original arithmetic, padded pool row, and readiness block.
+    constexpr bool kRotateRouteGroups =
+        kSpreadRouteRows || (kPublishDyBlocks && kNumRanks == 6);
     uint32_t route_group_rotation = 0;
 
     #pragma unroll
@@ -1634,7 +1647,8 @@ template <
     bool kXPrepared = false,
     uint32_t kRoutePreludeThreads = 256,
     bool kSkipUnweightedPadding = false,
-    bool kPublishDyBlocks = false>
+    bool kPublishDyBlocks = false,
+    bool kSpreadRouteRows = false>
 CUTLASS_GLOBAL __launch_bounds__(1024, 1) void
 sm100_bf16_mega_moe_backward_post_down_prelude(
     const int* expert_counts,
@@ -1662,7 +1676,8 @@ sm100_bf16_mega_moe_backward_post_down_prelude(
         kCombineOrderMode, kDoReverseDispatch, kComputeRouteDot,
         kWriteWeighted, kWeightedSourceIsRhs, kSynchronizeRanks,
         kSynchronizeAfterDispatch, kBarrierOnly, kXPrepared,
-        kRoutePreludeThreads, kSkipUnweightedPadding, kPublishDyBlocks>(
+        kRoutePreludeThreads, kSkipUnweightedPadding, kPublishDyBlocks,
+        kSpreadRouteRows>(
         expert_counts, backward_workspace, backward_sym_buffer,
         backward_grad_y, backward_x, backward_topk_weights,
         backward_grad_route, token_src_metadata, num_topk, num_pool_rows,

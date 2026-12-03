@@ -7,7 +7,9 @@
 #include <array>
 #include <atomic>
 #include <cstdint>
+#include <cstdlib>
 #include <functional>
+#include <string_view>
 
 #include <torch/python.h>
 
@@ -102,6 +104,7 @@ public:
         bool x_prepared = false;
         int route_prelude_threads = 256;
         bool skip_unweighted_padding = false;
+        bool spread_route_rows = false;
         uint32_t* dy_block_ready = nullptr;
         const int* expert_counts;
         layout::Workspace backward_workspace;
@@ -131,7 +134,7 @@ using namespace deep_gemm;
 static void __instantiate_kernel() {{
     auto ptr = reinterpret_cast<void*>(
         &{}<
-            {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}
+            {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}{}
         >);
 }};
 )",
@@ -151,7 +154,8 @@ static void __instantiate_kernel() {{
             args.x_prepared ? "true" : "false",
             args.route_prelude_threads,
             args.skip_unweighted_padding ? "true" : "false",
-            args.dy_block_ready ? "true" : "false");
+            args.dy_block_ready ? "true" : "false",
+            args.spread_route_rows ? ", true" : "");
     }
 
     static void launch(const auto& kernel, const Args& args) {
@@ -1214,6 +1218,16 @@ static void sm100_bf16_mega_moe_backward_post_down_prelude(
         static_cast<uint32_t>(backward_grad_y.size(0)),
         static_cast<uint32_t>(num_topk),
         0);
+    static const bool spread_qwen_route_rows = [] {
+        const char* value = std::getenv("DG_MEGA_MOE_FIXED_TOPK_SPREAD_ROUTE_ROWS");
+        return value != nullptr && std::string_view(value) == "1";
+    }();
+    const bool spread_route_rows =
+        spread_qwen_route_rows && hidden == 2048 && num_experts == 64 &&
+        num_ranks == 4 && num_topk == 8 && combine_order_mode == "fixed_topk" &&
+        do_reverse_dispatch && compute_route_dot && write_weighted &&
+        !synchronize_ranks && !synchronize_after_dispatch &&
+        !barrier_only && !dy_block_ready.has_value();
     SM100BF16MegaMoEBackwardPostDownPreludeRuntime::Args
         args = {
             .hidden = hidden,
@@ -1233,6 +1247,7 @@ static void sm100_bf16_mega_moe_backward_post_down_prelude(
             .route_prelude_threads =
                 route_prelude_threads,
             .skip_unweighted_padding = skip_unweighted_padding,
+            .spread_route_rows = spread_route_rows,
             .dy_block_ready = dy_block_ready.has_value()
                 ? reinterpret_cast<uint32_t*>(dy_block_ready->data_ptr<int>()) : nullptr,
             .expert_counts = expert_counts.data_ptr<int>(),

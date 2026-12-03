@@ -47,6 +47,7 @@ template <
     bool kSeparateL1 = false,
     bool kUseLocalityDomains = true,
     uint32_t kL2LagUnits = 0,
+    bool kPackedUpGate = false,
     bool kHasShared = (kNumSharedExperts > 0),
     uint32_t L1_SHAPE_N = kIntermediateHidden * 2,
     uint32_t L1_SHAPE_K = kHidden,
@@ -1080,7 +1081,7 @@ sm100_bf16_mega_moe_impl(void* y,
 
                 // TMA copy weights
                 if (cute::elect_one_sync()) {
-                    if (kSeparateL1 && task_info.block_phase == sched::BlockPhase::Linear1) {
+                    if ((kSeparateL1 || kPackedUpGate) && task_info.block_phase == sched::BlockPhase::Linear1) {
                         // Recreate the existing eight-row gate/up interleave
                         // directly in SMEM. K atoms keep their original stride
                         // across the full N tile, so MMA and its epilogue see
@@ -1101,13 +1102,14 @@ sm100_bf16_mega_moe_impl(void* y,
                                 tma::copy_nd<kAtomK, 8, kSwizzleBMode, b_dtype_t, 4>(
                                     &tensor_map_l1_weights, &shared_storage.full_barriers[stage_idx],
                                     dst, 2, k_idx + atom * kAtomK,
-                                    source_half_row, source_half, expert_idx);
+                                    kPackedUpGate ? source_row : source_half_row, kPackedUpGate ? 1 : source_half, expert_idx);
                                 // Separate routed weights require no fused
                                 // shared expert; borrow its unused descriptor.
                                 tma::copy_nd<kAtomK, 8, kSwizzleBMode, b_dtype_t, 4>(
-                                    &tensor_map_shared_l1_weights, &shared_storage.full_barriers[stage_idx],
+                                    kPackedUpGate ? &tensor_map_l1_weights : &tensor_map_shared_l1_weights,
+                                    &shared_storage.full_barriers[stage_idx],
                                     dst + 8 * kAtomK, 2, k_idx + atom * kAtomK,
-                                    source_half_row, source_half, expert_idx);
+                                    kPackedUpGate ? source_row : source_half_row, kPackedUpGate ? 0 : source_half, expert_idx);
                             }
                         }
                     } else {

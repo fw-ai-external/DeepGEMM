@@ -53,6 +53,7 @@ public:
         int num_ranks;
         float activation_clamp;
         bool fast_math;
+        bool packed_up_gate;
         std::string activation;
         bool save_l1_preact;
         bool save_stage_activations;
@@ -137,7 +138,7 @@ static void __instantiate_kernel() {{
         {},
         {},
         {},
-        {}
+        {}{}
     >);
 }};
 )", args.num_max_tokens_per_rank,
@@ -160,7 +161,7 @@ static void __instantiate_kernel() {{
     get_bf16_side_lora_combine_order_mode_name(args.combine_order_mode),
     args.save_down_unweighted ? "true" : "false",
     args.save_x ? "true" : "false",
-    args.side_lora_rank);
+    args.side_lora_rank, args.packed_up_gate ? ", true" : "");
     }
 
     static void launch(const std::shared_ptr<deep_jit::cuda::Kernel>& kernel, const Args& args) {
@@ -241,7 +242,8 @@ static void sm100_bf16_mega_moe_side_lora_forward(
     const std::optional<torch::Tensor>& side_lora_l1_scratch,
     const std::optional<torch::Tensor>& side_lora_l2_scratch,
     const std::optional<torch::Tensor>& side_lora_ready,
-    const float& side_lora_scale
+    const float& side_lora_scale,
+    const bool packed_up_gate
 ) {
     const auto num_ranks = static_cast<int>(sym_buffer_ptrs.size());
     const auto num_experts = num_experts_per_rank * num_ranks;
@@ -364,9 +366,10 @@ static void sm100_bf16_mega_moe_side_lora_forward(
                                                      config.block_k, config.load_block_m,
                                                      static_cast<int>(l1_acts.stride(-2)),
                                                      config.swizzle_acts_mode);
+    DG_HOST_ASSERT(not packed_up_gate or (num_ranks == 1 and l1_weights.dim() == 3 and l1_weights.is_contiguous()));
     const auto tensor_map_l1_weights = make_tma_2d_desc(l1_weights,
                                                         hidden, num_experts_per_rank * intermediate_hidden * 2,
-                                                        config.block_k, config.load_block_n,
+                                                        config.block_k, packed_up_gate ? 8 : config.load_block_n,
                                                         static_cast<int>(l1_weights.stride(-2)),
                                                         config.swizzle_weights_mode);
     const auto tensor_map_l1_output = make_tma_2d_desc(l2_acts,
@@ -482,6 +485,7 @@ static void sm100_bf16_mega_moe_side_lora_forward(
         .num_ranks = num_ranks,
         .activation_clamp = activation_clamp,
         .fast_math = fast_math,
+        .packed_up_gate = packed_up_gate,
         .activation = activation,
         .save_l1_preact = saved_l1_preact.has_value(),
         .save_stage_activations =

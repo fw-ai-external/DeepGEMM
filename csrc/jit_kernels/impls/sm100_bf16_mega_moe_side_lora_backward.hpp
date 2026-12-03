@@ -590,11 +590,10 @@ static void sm100_bf16_mega_moe_side_lora_backward(
     DG_HOST_ASSERT(
         route_weight_mode == "pre_down" ||
         route_weight_mode == "post_down");
-    // The BF16 side-LoRA specialization reuses the now-dead grad-h and
-    // activation planes for canonical gate/up derivatives after its W13
-    // dgrad consumes the forward-format interleave. Current training uses
-    // PRE_DOWN, whose phase plan keeps those planes distinct.
-    DG_HOST_ASSERT(route_weight_mode == "pre_down");
+    // Post-down keeps the W2 and route cotangents in separate planes.
+    DG_HOST_ASSERT(
+        route_weight_mode != "post_down" ||
+        (num_ranks == 1 && memory_mode == "dispatch_prepared"));
     DG_HOST_ASSERT(
         memory_mode == "legacy" ||
         memory_mode == "phase_ordered" ||

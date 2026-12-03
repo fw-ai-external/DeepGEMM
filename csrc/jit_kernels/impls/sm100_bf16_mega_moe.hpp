@@ -75,7 +75,8 @@ static void sm100_bf16_mega_moe(
     const float situ_beta, const float situ_linear_beta,
     const std::optional<torch::Tensor>& l1_up_weights,
     const bool bounded_lag,
-    const std::optional<int>& num_sms_opt = std::nullopt) {
+    const std::optional<int>& num_sms_opt = std::nullopt,
+    const bool packed_up_gate = false) {
     const auto num_ranks = static_cast<int>(sym_buffer_ptrs.size());
     const auto num_experts = num_experts_per_rank * num_ranks;
     const auto num_ring_tokens = static_cast<int>(l1_acts.size(0));
@@ -149,7 +150,14 @@ static void sm100_bf16_mega_moe(
                                                      config.block_k, config.load_block_m,
                                                      static_cast<int>(l1_acts.stride(-2)),
                                                      config.swizzle_acts_mode);
-    const auto tensor_map_l1_weights = make_tma_weights_3d_desc(
+    DG_HOST_ASSERT(not packed_up_gate or (not l1_up_weights.has_value() and num_shared_experts == 0
+        and num_ranks == 1 and l1_weights.dim() == 3 and l1_weights.is_contiguous()));
+    const auto tensor_map_l1_weights = packed_up_gate
+        ? make_tma_4d_desc(l1_weights, hidden, intermediate_hidden, 2, num_experts_per_rank,
+                           config.block_k, 8, 1, 1, l1_weights.stride(1),
+                           intermediate_hidden * l1_weights.stride(1), l1_weights.stride(0),
+                           config.swizzle_weights_mode)
+        : make_tma_weights_3d_desc(
         l1_weights, config.block_k, l1_up_weights.has_value() ? 8 : config.load_block_n,
         config.swizzle_weights_mode);
     const auto tensor_map_l1_output = make_tma_2d_desc(l2_acts,
@@ -227,7 +235,7 @@ static void __instantiate_kernel() {{
         {}, {}, {},
         {}, {},
         {},
-        {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}
+        {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}{}
     >);
 }};
 )", num_max_tokens_per_rank,
@@ -249,7 +257,8 @@ static void __instantiate_kernel() {{
         y.scalar_type() == torch::kFloat32,
         to_string(situ_beta), to_string(situ_linear_beta), l1_up_weights.has_value(),
         num_sms == jit->device.get_num_sms(),
-        bounded_lag ? sched::get_bounded_lag_units(num_max_tokens_per_rank, num_topk, num_experts_per_rank) : 0));
+        bounded_lag ? sched::get_bounded_lag_units(num_max_tokens_per_rank, num_topk, num_experts_per_rank) : 0,
+        packed_up_gate ? ", true" : ""));
 
     // Launch
     jit->launch(

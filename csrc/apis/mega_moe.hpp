@@ -592,7 +592,8 @@ static void bf16_mega_moe(
     const float situ_beta, const float situ_linear_beta,
     const std::optional<torch::Tensor>& l1_up_weights,
     const bool bounded_lag,
-    const std::optional<int>& num_sms_opt = std::nullopt) {
+    const std::optional<int>& num_sms_opt = std::nullopt,
+    const bool packed_up_gate = false) {
     // Config checks
     const auto num_tokens = static_cast<int>(y.size(0));
     DG_HOST_ASSERT(activation == "swiglu" or activation == "geglu" or activation == "situ");
@@ -745,7 +746,7 @@ static void bf16_mega_moe(
                             precomputed_route_counts,
                             active_pool_rows,
                             route_count_mismatch,
-                            saved_x, situ_beta, situ_linear_beta, l1_up_weights, bounded_lag, num_sms_opt);
+                            saved_x, situ_beta, situ_linear_beta, l1_up_weights, bounded_lag, num_sms_opt, packed_up_gate);
     } else {
         DG_HOST_UNREACHABLE("Unsupported architecture");
     }
@@ -942,7 +943,8 @@ static void bf16_mega_moe_side_lora(
     const std::optional<torch::Tensor>& side_lora_l1_scratch,
     const std::optional<torch::Tensor>& side_lora_l2_scratch,
     const std::optional<torch::Tensor>& side_lora_ready,
-    const float& side_lora_scale
+    const float& side_lora_scale,
+    const bool packed_up_gate
 ) {
     // Config checks
     const auto num_tokens = static_cast<int>(y.size(0));
@@ -1059,7 +1061,7 @@ static void bf16_mega_moe_side_lora(
                             side_lora_l1_scratch,
                             side_lora_l2_scratch,
                             side_lora_ready,
-                            side_lora_scale);
+                            side_lora_scale, packed_up_gate);
     } else {
         DG_HOST_UNREACHABLE("Unsupported architecture");
     }
@@ -1082,6 +1084,8 @@ static void register_apis(pybind11::module_& m) {
     m.attr("BF16_MEGAMOE_KIMI_SHRINK_EP6") = true;
     m.attr("BF16_MEGAMOE_SCOPED_SM_BUDGET") = true;
     m.attr("BF16_MEGAMOE_SEPARATE_L1") = true;
+    m.attr("BF16_MEGAMOE_PACKED_UP_GATE") = true;
+    m.attr("BF16_MEGAMOE_SIDE_LORA_POST_DOWN_EP1") = true;
     m.def("bf16_mega_moe_side_lora", &bf16_mega_moe_side_lora);
     m.def("get_symm_buffer_size_for_mega_moe_side_lora", &get_symm_buffer_size_for_mega_moe_side_lora);
     m.def("get_num_ring_tokens_for_mega_moe", &get_num_ring_tokens_for_mega_moe,
@@ -1202,7 +1206,8 @@ static void register_apis(pybind11::module_& m) {
         py::arg("situ_linear_beta") = std::numeric_limits<float>::infinity(),
         py::arg("l1_up_weights") = py::none(),
         py::arg("bounded_lag") = false,
-        py::arg("num_sms") = py::none());
+        py::arg("num_sms") = py::none(),
+        py::arg("packed_up_gate") = false);
 }
 
 } // namespace deep_gemm::mega
