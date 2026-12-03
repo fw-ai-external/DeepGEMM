@@ -94,10 +94,26 @@ from ._C import (
     # Layout kernels
     transform_sf_into_required_layout,
     # MegaMoE
+    get_block_m_for_mega_moe_inference,
+    # MegaMoE legacy alias (fork training entry points keep the unqualified name)
     get_block_m_for_mega_moe,
 )
 
 # Mega kernels
+# Upstream 2.9 (#525) MegaMoE inference APIs, imported under explicit `*_inference`
+# names so they cannot collide with the fork's training-capable entry points.
+from .mega_moe import (
+    SymmetricBuffer,
+    MegaMoEInferenceSymmetricBuffer,
+    get_symm_buffer_for_mega_moe_inference,
+    transform_weights_for_mega_moe_inference,
+    fp8_fp4_mega_moe_inference,
+    bf16_mega_moe_inference,
+)
+
+# Fork MegaMoE training, backward and side-LoRA entry points (legacy names kept
+# authoritative: `fp8_fp4_mega_moe`, `bf16_mega_moe` and `SymmBuffer` here are the
+# fork implementations, not the serving/inference ones).
 from .mega import (
     CombineOrderMode,
     RouteWeightMode,
@@ -141,6 +157,9 @@ from . import testing
 from . import utils
 from .utils import *
 
+# Experimental kernels
+from ._C import experimental
+
 # Legacy Triton kernels for A100
 try:
     from . import legacy
@@ -154,10 +173,12 @@ _C.init(os.path.dirname(os.path.abspath(__file__)))
 # Release handles and workspaces while Python, PyTorch and CUDA are still available.
 atexit.register(shutdown)
 
-__version__ = '2.8.2'
+__version__ = '2.9.4'
 
 # Optional BF16-logit sigmoid scoring, preserving low-latency router precision.
 bf16_mega_gate_supports_sigmoid_bf16 = True
 
+# Serving capability markers. Normal mHC clears its tagged barriers before launch;
+# upstream Shifted mHC uses cooperative launches with reusable zero-based counters.
 # Mega-mHC split barriers are tagged by an epoch, so CUDA graph replays are safe.
 mega_mhc_supports_graph_replay = True

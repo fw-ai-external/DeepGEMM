@@ -2,8 +2,9 @@
 
 Usage: python tests/compile_mega_moe_compat.py --output-dir /tmp/mega-moe-compile
 Requires nvcc and the CUTLASS submodule. This checks compilation, not GPU results.
-Use --variants partial-grid, backward-math, or k31-route for the optional
-Kimi compatibility matrices; the default matrix and CI cost stay unchanged.
+Use --variants partial-grid, backward-math, k31-route or inference for the
+optional Kimi compatibility and inference-kernel matrices; the default matrix
+and CI cost stay unchanged.
 """
 
 import argparse
@@ -139,8 +140,72 @@ def cases():
 
 
 
+
+def inference_cases():
+    """Template arguments as the inference host source generators emit them.
+
+    Rows mirror `get_mega_moe_inference_config` output for the serving shape
+    (BLOCK_M=240) and for a small batch (BLOCK_M=16/64), so a heuristic change
+    fails here instead of on a GPU lane.
+    """
+    def fp8(num_max_tokens, hidden, intermediate_hidden, num_experts, num_shared, num_topk,
+            block_m, store_block_m, sf_block_m, sf_block_n, num_ring_tokens, num_sf_ring_tokens,
+            num_stages, num_bytes_per_pull, num_pull_tokens, num_sms, num_ranks, use_locality,
+            activation, clamp, situ_beta, situ_linear_beta, fast_math, with_rms_norm,
+            weight_dtype, output_dtype):
+        return [num_max_tokens, hidden, intermediate_hidden, num_experts, num_shared, num_topk,
+                block_m, 128, 128, store_block_m, sf_block_m, sf_block_n,
+                num_ring_tokens, num_sf_ring_tokens, num_stages, num_bytes_per_pull, num_pull_tokens,
+                128, 128, 256, num_sms, num_ranks, use_locality,
+                activation, clamp, situ_beta, situ_linear_beta, fast_math, with_rms_norm,
+                weight_dtype, output_dtype]
+
+    def bf16(num_max_tokens, hidden, intermediate_hidden, num_experts, num_shared, num_topk,
+             block_m, store_block_m, num_ring_tokens, num_stages, num_bytes_per_pull, num_pull_tokens,
+             num_sms, num_ranks, use_locality, clamp, fast_math):
+        return [num_max_tokens, hidden, intermediate_hidden, num_experts, num_shared, num_topk,
+                block_m, 128, 64, store_block_m, num_ring_tokens, num_stages,
+                num_bytes_per_pull, num_pull_tokens, 128, 128, 256, num_sms, num_ranks, use_locality,
+                clamp, fast_math]
+
+    infinity = "cute::numeric_limits<float>::infinity()"
+    fp4_weights, fp8_weights = "cutlass::detail::float_e2m1_unpacksmem_t", "cutlass::float_e4m3_t"
+    yield ("inference_fp8_fp4_serving_swiglu", "sm100_fp8_fp4_mega_moe_inference",
+           "sm100_fp8_fp4_mega_moe_inference_impl",
+           fp8(8192, 7168, 3072, 384, 1, 6, 240, 40, 256, 128, 405120, 3240960, 5, 3584, 1,
+               148, 8, True, "mega_moe::inference::Activation::SwiGLU", "0x1.4p+3f", "0x1p+0f",
+               infinity, True, False, fp4_weights, "nv_bfloat16"))
+    yield ("inference_fp8_fp4_situ_rms_fp32", "sm100_fp8_fp4_mega_moe_inference",
+           "sm100_fp8_fp4_mega_moe_inference_impl",
+           fp8(8192, 7168, 3072, 384, 0, 6, 240, 40, 256, 128, 405120, 3240960, 5, 3584, 1,
+               148, 8, True, "mega_moe::inference::Activation::SiTU", "0x1.4p+3f", "0x1p+3f",
+               "0x1.9p+4f", False, True, fp4_weights, "float"))
+    yield ("inference_fp8_fp8_geglu_partial_grid", "sm100_fp8_fp4_mega_moe_inference",
+           "sm100_fp8_fp4_mega_moe_inference_impl",
+           fp8(8192, 7168, 3072, 384, 1, 6, 240, 40, 256, 128, 405120, 3240960, 5, 3584, 1,
+               144, 8, False, "mega_moe::inference::Activation::GeGLU", infinity, "0x1p+0f",
+               infinity, True, False, fp8_weights, "nv_bfloat16"))
+    yield ("inference_fp8_fp4_small_batch", "sm100_fp8_fp4_mega_moe_inference",
+           "sm100_fp8_fp4_mega_moe_inference_impl",
+           fp8(512, 2048, 512, 64, 1, 4, 16, 8, 128, 128, 19200, 153600, 11, 2048, 2,
+               148, 1, True, "mega_moe::inference::Activation::SwiGLU", "0x1.4p+3f", "0x1p+0f",
+               infinity, True, False, fp4_weights, "nv_bfloat16"))
+    yield ("inference_bf16_serving_swiglu", "sm100_bf16_mega_moe_inference",
+           "sm100_bf16_mega_moe_inference_impl",
+           bf16(8192, 7168, 3072, 384, 1, 6, 240, 40, 405120, 6, 3584, 1, 148, 8, True,
+                "0x1.4p+3f", True))
+    yield ("inference_bf16_small_batch", "sm100_bf16_mega_moe_inference",
+           "sm100_bf16_mega_moe_inference_impl",
+           bf16(512, 2048, 512, 64, 0, 4, 64, 16, 19200, 10, 4096, 1, 148, 1, False,
+                infinity, False))
+
+
 def selected_cases(variant):
     """Keep optional compile matrices in one harness without monkeypatching it."""
+    if variant == "inference":
+        for case in inference_cases():
+            yield case
+        return
     if variant == "k31-route":
         for order in ("DeepEPV1", "FixedTopK"):
             for route_dot in (False, True):
@@ -173,7 +238,7 @@ def main():
     parser.add_argument("--nvcc", default="nvcc")
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--case-prefix", default="")
-    parser.add_argument("--variants", choices=("compat", "partial-grid", "backward-math", "k31-route"),
+    parser.add_argument("--variants", choices=("compat", "partial-grid", "backward-math", "k31-route", "inference"),
                         default="compat")
     args = parser.parse_args()
     args.output_dir.mkdir(parents=True, exist_ok=True)

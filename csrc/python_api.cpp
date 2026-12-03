@@ -8,12 +8,14 @@
 #include "apis/attention.hpp"
 #include "apis/einsum.hpp"
 #include "apis/epilogue_class.hpp"
+#include "apis/experimental.hpp"
 #include "apis/hyperconnection.hpp"
 #include "apis/gemm.hpp"
 #include "apis/layout.hpp"
 #include "apis/locality_domain.hpp"
 #include "apis/mega_moe.hpp"
-#include "apis/mega_mhc.hpp"
+#include "apis/mega_moe_inference.hpp"
+#include "apis/mega_mhc_inference.hpp"
 #include "apis/mega_gate.hpp"
 #include "apis/mega_backward.hpp"
 #include "apis/mega_nvfp4.hpp"
@@ -46,8 +48,12 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     deep_gemm::gemm::register_apis(m);
     deep_gemm::layout::register_apis(m);
     deep_gemm::mega::register_apis(m);
+    deep_gemm::mega_moe::inference::register_apis(m);
     deep_gemm::mega_mhc::register_apis(m);
     deep_gemm::mega_gate::register_apis(m);
     deep_gemm::mega_backward::register_apis(m);
     deep_gemm::mega_nvfp4::register_apis(m);
+
+    // Register experimental kernels
+    deep_gemm::experimental::register_apis(m);
 }

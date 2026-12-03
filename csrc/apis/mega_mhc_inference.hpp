@@ -1,42 +1,22 @@
 #pragma once
 
-#include <unordered_map>
-#include <c10/cuda/CUDAGraphsC10Utils.h>
-
 #include "../utils/compatibility.hpp"
 
-#include "../jit_kernels/impls/sm100_mega_mhc.hpp"
+#include "../jit_kernels/impls/sm100_mega_mhc_inference.hpp"
+#include "../jit_kernels/impls/sm100_mega_mhc_normal.hpp"
 #include "../utils/layout.hpp"
 
 namespace deep_gemm::mega_mhc {
 
 namespace mhc_layout = layout::mega_mhc;
 
-static uint32_t get_num_splits(const uint32_t num_m_blocks, const uint32_t hidden, const uint32_t num_sms) {
-    if (heuristics_runtime->get_deterministic_algorithms())
-        return mhc_layout::kDefaultNumSplits;
-
-    // Fewest splits that still reach the shortest possible longest task
-    const uint32_t num_k_blocks = hidden / mhc_layout::BLOCK_K;
-    const uint32_t max_num_splits = cute::min(
-        mhc_layout::kNumMaxSplits, cute::max(mhc_layout::kDefaultNumSplits, num_sms / num_m_blocks));
-    return math::ceil_div(num_k_blocks, math::ceil_div(num_k_blocks, max_num_splits));
-}
-
-static const torch::Tensor& get_split_barriers(const torch::TensorOptions& options) {
-    const auto stream = at::cuda::getCurrentCUDAStream();
-    DG_HOST_ASSERT(options.device() == stream.device());
-    static std::unordered_map<c10::cuda::CUDAStream, torch::Tensor> split_barriers_by_stream;
-    auto& split_barriers = split_barriers_by_stream[stream];
-    if (not split_barriers.defined()) {
-        // Warm up each stream before capture so one-time zeroing is not replayed with the graph.
-        DG_HOST_ASSERT(c10::cuda::currentStreamCaptureStatusMayInitCtx() == c10::cuda::CaptureStatus::None);
-        split_barriers = torch::zeros(
-            {mhc_layout::kNumSplitBarriers, mhc_layout::kNumMaxMBlocks, mhc_layout::kSplitBarrierLineBytes},
-            options.dtype(torch::kByte));
-    }
-    return split_barriers;
-}
+// The public validation is shared; each backend still owns its workspace ABI.
+static_assert(mhc_layout::kNumRoutes == layout::mega_mhc_normal::kNumRoutes);
+static_assert(mhc_layout::kNumHCOutputs == layout::mega_mhc_normal::kNumHCOutputs);
+static_assert(mhc_layout::kNumMaxTokens == layout::mega_mhc_normal::kNumMaxTokens);
+static_assert(mhc_layout::kHiddenPerSFWord == layout::mega_mhc_normal::kHiddenPerSFWord);
+static_assert(mhc_layout::BLOCK_K * mhc_layout::kDefaultNumSplits ==
+              layout::mega_mhc_normal::BLOCK_K * layout::mega_mhc_normal::kDefaultNumSplits);
 
 /**
  * Execute shifted or normal mHC, generate the next mixes, and apply RMSNorm
@@ -75,47 +55,53 @@ static const torch::Tensor& get_split_barriers(const torch::TensorOptions& optio
  *     None
  *
  * Notes:
- *     shifted_prev_mix and new_prev_mix are both tensors for shifted mHC and
- *     both None for normal mHC. Split-K is selected per invocation: 16 with
- *     deterministic algorithms; otherwise the fewest unequal whole-block splits
- *     that reach the shortest longest producer task. FP8 gran_k is 32, with four
- *     UE8M0 scaling factors packed into each int32.
+ *     The two prev-mix arguments must both be tensors (Shifted) or both None (Normal).
+ *     Split-K is selected per invocation: 16 with deterministic algorithms;
+ *     otherwise each backend uses its own split heuristic.
+ *     FP8 gran_k is 32, with four UE8M0 scaling factors packed into each int32.
  *     y_bf16 and y_fp8 are independent optional outputs; at least one is required.
  *     With y_fp8, supply exactly either y_gemm_sf alone, or y_routed_sf and
  *     y_shared_sf together. y_gemm_sf is TMA-aligned column-major,
  *     y_routed_sf is contiguous row-major, and y_shared_sf is the Mega MoE
  *     shared-expert layout and requires shared_sf_block_m > 0.
+ *     Split barriers are allocated per stream and must be initialized before
+ *     CUDA Graph capture; calls sharing them, including replays of graphs
+ *     captured on that stream, must execute in order. All paths use cooperative
+ *     launches. Shifted uses the upstream kernel at the full SM count and the
+ *     legacy kernel when the configured SM count is capped.
  */
-static void mega_mhc(const torch::Tensor& x,
-                     const torch::Tensor& residual,
-                     const std::optional<torch::Tensor>& shifted_prev_mix,
-                     const torch::Tensor& post_mix,
-                     const torch::Tensor& comb_res_mix,
-                     const torch::Tensor& fn,
-                     const torch::Tensor& mix_scales,
-                     const torch::Tensor& mix_bases,
-                     const int& hc_mult,
-                     const float& hc_norm_eps,
-                     const float& hc_pre_eps,
-                     const float& hc_post_scale,
-                     const float& sinkhorn_eps,
-                     const int& num_sinkhorn_iters,
-                     const torch::Tensor& rmsnorm_weight,
-                     const float& rmsnorm_eps,
-                     const float& rmsnorm_scale,
-                     const torch::Tensor& new_residual,
-                     const std::optional<torch::Tensor>& new_prev_mix,
-                     const torch::Tensor& new_post_mix,
-                     const torch::Tensor& new_comb_res_mix,
-                     const std::optional<torch::Tensor>& y_bf16,
-                     const std::optional<torch::Tensor>& y_fp8,
-                     const std::optional<torch::Tensor>& y_gemm_sf,
-                     const std::optional<torch::Tensor>& y_routed_sf,
-                     const std::optional<torch::Tensor>& y_shared_sf,
-                     const int& shared_sf_block_m) {
-    // Shifted state is all-or-nothing; FP8 uses either GEMM SF or routed and shared SF together
+static void mega_mhc(
+    const torch::Tensor& x,
+    const torch::Tensor& residual,
+    const std::optional<torch::Tensor>& shifted_prev_mix,
+    const torch::Tensor& post_mix,
+    const torch::Tensor& comb_res_mix,
+    const torch::Tensor& fn,
+    const torch::Tensor& mix_scales,
+    const torch::Tensor& mix_bases,
+    const int& hc_mult,
+    const float& hc_norm_eps,
+    const float& hc_pre_eps,
+    const float& hc_post_scale,
+    const float& sinkhorn_eps,
+    const int& num_sinkhorn_iters,
+    const torch::Tensor& rmsnorm_weight,
+    const float& rmsnorm_eps,
+    const float& rmsnorm_scale,
+    const torch::Tensor& new_residual,
+    const std::optional<torch::Tensor>& new_prev_mix,
+    const torch::Tensor& new_post_mix,
+    const torch::Tensor& new_comb_res_mix,
+    const std::optional<torch::Tensor>& y_bf16,
+    const std::optional<torch::Tensor>& y_fp8,
+    const std::optional<torch::Tensor>& y_gemm_sf,
+    const std::optional<torch::Tensor>& y_routed_sf,
+    const std::optional<torch::Tensor>& y_shared_sf,
+    const int& shared_sf_block_m
+) {
     const bool is_shifted = shifted_prev_mix.has_value();
     DG_HOST_ASSERT(is_shifted == new_prev_mix.has_value());
+    // FP8 uses either GEMM SF or routed and shared SF together.
     DG_HOST_ASSERT(y_routed_sf.has_value() == y_shared_sf.has_value());
     DG_HOST_ASSERT(not (y_gemm_sf.has_value() and y_routed_sf.has_value()));
     DG_HOST_ASSERT(y_bf16.has_value() or y_fp8.has_value());
@@ -152,7 +138,7 @@ static void mega_mhc(const torch::Tensor& x,
     DG_HOST_ASSERT(new_comb_res_mix.sizes() == comb_res_mix.sizes());
 
     if (is_shifted) {
-        const auto [prev_tokens, prev_num_routes, prev_width] = get_shape<3>(shifted_prev_mix.value());
+        const auto [prev_tokens, prev_num_routes, prev_width] = get_shape<3>(*shifted_prev_mix);
         DG_HOST_ASSERT(prev_tokens == num_tokens and prev_num_routes == num_routes and prev_width == 1);
         DG_HOST_ASSERT(new_prev_mix->sizes() == shifted_prev_mix->sizes());
     }
@@ -176,8 +162,8 @@ static void mega_mhc(const torch::Tensor& x,
     check_dense(new_post_mix, torch::kFloat);
     check_dense(new_comb_res_mix, torch::kFloat);
     if (is_shifted) {
-        check_dense(shifted_prev_mix.value(), torch::kFloat);
-        check_dense(new_prev_mix.value(), torch::kFloat);
+        check_dense(*shifted_prev_mix, torch::kFloat);
+        check_dense(*new_prev_mix, torch::kFloat);
     }
 
     const auto check_norm_output = [&](const torch::Tensor& tensor, const torch::ScalarType& dtype) {
@@ -222,11 +208,24 @@ static void mega_mhc(const torch::Tensor& x,
 
     DG_HOST_ASSERT(jit->device.get_arch_major() == 10);
     const auto num_sms = runtime->get_num_sms();
+    // GEMM and routed SF differ only in strides and share one primary writer.
+    const auto& y_primary_sf = y_routed_sf.has_value() ? y_routed_sf : y_gemm_sf;
+    if (not is_shifted or num_sms < jit->device.get_num_sms()) {
+        mega_mhc_normal::sm100_mega_mhc_legacy(
+            x, residual, post_mix, comb_res_mix, shifted_prev_mix, fn, mix_scales, mix_bases,
+            hc_norm_eps, hc_pre_eps, hc_post_scale, sinkhorn_eps, num_sinkhorn_iters,
+            rmsnorm_weight, rmsnorm_eps, new_residual, new_prev_mix, new_post_mix, new_comb_res_mix,
+            y_bf16, y_fp8, y_primary_sf, y_shared_sf,
+            shared_sf_block_m, rmsnorm_scale, num_tokens, hidden, num_sms);
+        return;
+    }
+
+    // Keep the upstream Shifted full-SM grid and zero-based counter protocol.
     const auto num_m_blocks = mhc_layout::Workspace<>::get_num_m_blocks(static_cast<uint32_t>(num_tokens));
     const auto num_splits = get_num_splits(num_m_blocks, static_cast<uint32_t>(hidden), static_cast<uint32_t>(num_sms));
     const auto num_mhc_scratch_bytes = mhc_layout::Workspace<>::get_num_scratch_bytes(num_m_blocks, num_splits);
 
-    const bool needs_bf16_scratch = not y_bf16.has_value() and is_shifted;
+    const bool needs_bf16_scratch = not y_bf16.has_value();
     const auto num_bf16_scratch_bytes = needs_bf16_scratch ? static_cast<int64_t>(num_tokens) * hidden * x.element_size() : 0;
     const auto scratch = torch::empty({static_cast<int64_t>(num_mhc_scratch_bytes) + num_bf16_scratch_bytes},
                                       x.options().dtype(torch::kByte));
@@ -235,17 +234,14 @@ static void mega_mhc(const torch::Tensor& x,
     // Shifted FP8 is derived from rounded BF16, so FP8-only calls borrow the scratch tail for that numerical boundary.
     const auto y_bf16_storage = needs_bf16_scratch ? scratch.narrow(0, num_mhc_scratch_bytes, num_bf16_scratch_bytes).
                                                      view(torch::kBFloat16).view({num_tokens, hidden})
-                                                   : y_bf16.value_or(x);
-
-    // GEMM and routed SF differ only in strides and share one primary writer.
-    const auto& y_primary_sf = y_routed_sf.has_value() ? y_routed_sf : y_gemm_sf;
+                                                   : y_bf16.value();
 
     sm100_mega_mhc(
-        x, residual, post_mix, comb_res_mix, shifted_prev_mix,
+        x, residual, post_mix, comb_res_mix, *shifted_prev_mix,
         fn, mix_scales, mix_bases,
         hc_norm_eps, hc_pre_eps, hc_post_scale, sinkhorn_eps, num_sinkhorn_iters,
         rmsnorm_weight, rmsnorm_eps,
-        new_residual, new_prev_mix, new_post_mix, new_comb_res_mix,
+        new_residual, *new_prev_mix, new_post_mix, new_comb_res_mix,
         y_bf16_storage, y_bf16.has_value(), scratch, split_barriers,
         y_fp8, y_primary_sf, y_shared_sf,
         shared_sf_block_m, rmsnorm_scale, num_tokens, hidden, num_splits, num_sms);

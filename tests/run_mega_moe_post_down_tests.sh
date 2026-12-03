@@ -12,7 +12,7 @@ common=(
   --correctness-only
 )
 
-# Canonical, versioned legacy PRE_DOWN bit-pattern regression.
+# Canonical PRE_DOWN bit-pattern regression with route-keyed W2 inputs.
 python "${common[@]}" \
   --mma-type fp8xfp4 \
   --num-processes 1 \
@@ -72,3 +72,23 @@ for mma_type in bf16xbf16 fp8xfp4; do
     done
   done
 done
+
+# The fused activation only reproduces the reference bitwise without fast math:
+# `--fast-math 0` evaluates `gate / (1 + exp(-gate))` exactly like aten.silu,
+# while the default fast-math build rounds the reciprocal separately and so is
+# bounded by BF16 round-off (see bf16_parity_violations).
+python "${common[@]}" \
+  --mma-type bf16xbf16 \
+  --num-processes 2 \
+  --num-max-tokens-per-rank 384 \
+  --num-tokens 16 \
+  --num-topk 2 \
+  --expect-block-m 16 \
+  --routing skew \
+  --masked-ratio 0.25 \
+  --route-weight-mode pre_down \
+  --combine-order-mode fixed_topk \
+  --active-saved-pool \
+  --save-l1-preact \
+  --test-backward \
+  --fast-math 0

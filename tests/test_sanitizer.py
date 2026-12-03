@@ -25,6 +25,30 @@ from {module_name} import {func_name}
 {func_name}()
 """
 
+# Distributed harnesses spawn `torch.multiprocessing` workers or require rank/argparse
+# parameters, so the zero-argument template above cannot invoke their entries. Both the
+# fork's legacy harness and the upstream 2.9.4 harness are listed: the 2.9.4 integration
+# renamed the exclusion instead of keeping both, which made `--funcs all` call the legacy
+# entry point with no arguments. Keep them in one list so a rename cannot drop a module.
+DISTRIBUTED_TEST_FILES = [
+    'test_mega_moe.py', 'test_mega_moe_inference.py',
+    'test_mega_moe_training.py', 'test_mega_moe_nvfp4.py',
+]
+EXCLUDE_FILES = ['test_sanitizer.py', 'generators.py', 'test_locality_domain.py'] + DISTRIBUTED_TEST_FILES
+
+
+def test_distributed_worker_harnesses_are_excluded() -> None:
+    # Regression: every distributed test module must stay out of the zero-argument scan, and
+    # each exclusion must still name a real harness (spawn-based or rank/argparse-based).
+    for filename in DISTRIBUTED_TEST_FILES:
+        assert filename in EXCLUDE_FILES
+        path = os.path.join(script_dir, filename)
+        assert os.path.isfile(path), f'{filename} is missing; drop the stale exclusion'
+        with open(path) as f:
+            source = f.read()
+        assert 'torch.multiprocessing.spawn' in source, f'{filename} no longer spawns workers'
+        assert 'def test(' in source or 'def test_' in source, f'{filename} has no test entry point'
+
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser()
@@ -38,9 +62,9 @@ if __name__ == '__main__':
             module_name, func_name = name.split('.')
             funcs.append((module_name, func_name))
     else:
-        # Get all test functions except those related to cuBLAS
+        # Get all test functions except those related to cuBLAS and distributed harnesses
         files = [f for f in os.listdir(script_dir) if f.endswith('.py')]
-        exclude_files = ['test_sanitizer.py', 'generators.py', 'test_mega_moe.py', 'test_locality_domain.py']
+        exclude_files = EXCLUDE_FILES
         funcs = [
             (module_name, name)
             for module_name in [os.path.splitext(f)[0] for f in files if f not in exclude_files]

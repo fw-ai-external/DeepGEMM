@@ -89,7 +89,7 @@ bf16_mega_gate(const torch::Tensor& x,
                const std::optional<torch::Tensor>& unmapped_topk_idx,
                const std::optional<torch::Tensor>& force_random,
                const std::optional<std::tuple<torch::Tensor, torch::Tensor>>& out) {
-    constexpr int kHiddenAlignment = 256, kNumMaxRoutedExperts = 512, kNumMaxTopk = 32;
+    constexpr int kHiddenAlignment = static_cast<int>(mega_gate_layout::BLOCK_K), kNumMaxRoutedExperts = 512, kNumMaxTopk = 32;
     const auto [num_tokens, hidden] = get_shape<2>(x);
     const auto num_routed_experts = static_cast<int>(weight.size(0));
     DG_HOST_ASSERT(hidden > 0 and hidden % kHiddenAlignment == 0);
@@ -188,10 +188,12 @@ bf16_mega_gate(const torch::Tensor& x,
     return {topk_idx, topk_weights};
 }
 
+// Fireworks' packed sigmoid router uses this to check whether its split-K
+// implementation matches the native gate. Report the same heuristic as launch.
 static pybind11::dict get_bf16_mega_gate_config(const int& num_tokens, const int& hidden,
                                                 const int& num_routed_experts, const int& num_topk) {
     DG_HOST_ASSERT(num_tokens > 0 and num_tokens <= static_cast<int>(mega_gate_layout::kNumMaxTokens));
-    DG_HOST_ASSERT(hidden > 0 and hidden % 256 == 0);
+    DG_HOST_ASSERT(hidden > 0 and hidden % static_cast<int>(mega_gate_layout::BLOCK_K) == 0);
     DG_HOST_ASSERT(num_routed_experts > 0 and num_routed_experts <= 512 and
                    num_routed_experts % static_cast<int>(mega_gate_layout::kNumExpertsPerLaneVector) == 0);
     DG_HOST_ASSERT(num_topk > 0 and num_topk <= num_routed_experts and num_topk <= 32);
