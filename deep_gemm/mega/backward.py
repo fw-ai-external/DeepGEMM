@@ -922,8 +922,20 @@ def fp8_fp4_mega_moe_backward_dgrad_swiglu(
     down_unweighted_output: Optional[torch.Tensor] = None,
     grad_route_output: Optional[torch.Tensor] = None,
     rank_uniform_block_m: bool = False,
+    comm_claim: bool = False,
+    kernel_trace: Optional[torch.Tensor] = None,
+    gate_up_prepared: bool = False,
 ) -> None:
     """Run the production L1 replay, dgrad/SwiGLU, and grad-x dispatch.
+
+    With gate_up_prepared, gate_up_output already holds the forward's saved
+    L1 pre-activation (saved_l1_preact) and the kernel skips the L1 replay.
+    The forward and the replay produce the same bits.
+
+    With comm_claim, every phase takes work from workspace counters instead
+    of a static CTA split and grid barriers, so the launch finishes even when
+    other kernels hold some SMs. Results are bitwise identical. It requires a
+    multi-rank symmetric buffer and direct_remote_grad_x.
 
     POST_DOWN writes BF16 ``score * grad_y`` to ``grad_ye``, retains
     unweighted ``h_act`` in ``h_weighted_output`` for W2 wgrad, and computes
@@ -963,6 +975,10 @@ def fp8_fp4_mega_moe_backward_dgrad_swiglu(
         raise ValueError("direct remote grad-x requires W13 dgrad")
     if direct_remote_grad_x and sym_buffer is None:
         raise ValueError("direct remote grad-x requires a symmetric buffer")
+    if comm_claim and (
+        sym_buffer is None or sym_buffer.group.size() < 2 or not direct_remote_grad_x
+    ):
+        raise ValueError("comm_claim requires a multi-rank symmetric buffer and direct remote grad-x")
     if sym_buffer is not None:
         if grad_y is None or topk_weights is None or token_src_metadata is None:
             raise ValueError("in-kernel EP dispatch requires grad_y, topk_weights, " "and token_src_metadata")
@@ -1033,6 +1049,9 @@ def fp8_fp4_mega_moe_backward_dgrad_swiglu(
         grad_y_unweighted_output,
         down_unweighted_output,
         grad_route_output,
+        comm_claim,
+        kernel_trace,
+        gate_up_prepared,
     )
 
 
