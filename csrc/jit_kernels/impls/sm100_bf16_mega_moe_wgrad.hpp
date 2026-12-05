@@ -71,8 +71,6 @@ static void sm100_bf16_mega_moe_wgrad_1sm(
     DG_HOST_ASSERT(kBlockK == 16 or kBlockK == 32 or kBlockK == 64);
     DG_HOST_ASSERT(pool_block_m % 16 == 0);
     const bool mask_grouped_k_tail = pool_block_m % kBlockK != 0;
-    const int kNumStages = deep_jit::get_env<int>(
-        "DG_BF16_MEGA_MOE_WGRAD_NUM_STAGES", 4);
     const int kSwizzle =
         kBlockK * static_cast<int>(sizeof(cutlass::bfloat16_t));
     const int output_element_size = static_cast<int>(d.element_size());
@@ -89,9 +87,24 @@ static void sm100_bf16_mega_moe_wgrad_1sm(
     const int num_threads =
         kNumNonEpilogueThreads + kNumEpilogueThreads +
         num_extra_combine_threads;
+    const int num_sms = get_mega_moe_num_sms();
+    // A CTA pair shares each 256-column B tile (one 2-SM UMMA, B multicast):
+    // half the B loads per CTA and room for more stages. Same per-element
+    // accumulation order, so the result is bitwise identical to one CTA.
+    const int kClusterM = deep_jit::get_env<int>(
+        "DG_BF16_MEGA_MOE_WGRAD_CLUSTER_M",
+        kBlockN == 256 and num_sms % 2 == 0 and (m / kBlockM) % 2 == 0 and m % kBlockM == 0 ? 2 : 1);
+    DG_HOST_ASSERT(kClusterM == 1 or kClusterM == 2);
+    DG_HOST_ASSERT(num_sms % kClusterM == 0 and (kClusterM == 1 or (m % kBlockM == 0 and (m / kBlockM) % 2 == 0)));
+    const int kStageBytes =
+        (kBlockM + kBlockN / kClusterM) * kBlockK * static_cast<int>(sizeof(cutlass::bfloat16_t));
+    const int kStoreBytes = 2 * kBlockM * kStoreBlockN * output_element_size + 1024;
+    const int kNumStages = deep_jit::get_env<int>(
+        "DG_BF16_MEGA_MOE_WGRAD_NUM_STAGES",
+        std::min(6, (SM100ArchSpec::smem_capacity - kStoreBytes) / kStageBytes));
     const int kSmemSize =
         2 * kBlockM * kStoreBlockN * output_element_size +
-        kNumStages * (kBlockM + kBlockN) * kBlockK *
+        kNumStages * (kBlockM + kBlockN / kClusterM) * kBlockK *
             sizeof(cutlass::bfloat16_t) +
         1024;
 
@@ -101,7 +114,6 @@ static void sm100_bf16_mega_moe_wgrad_1sm(
     // cooperative mega launch. `jit->device.get_num_sms()` would ignore both
     // the DG_MEGA_MOE_SM_HEADROOM env and the process-wide set_num_sms
     // override and always launch a full-device grid (INC-1291).
-    const int num_sms = get_mega_moe_num_sms();
     const auto desc = GemmDesc{
         .gemm_type = GemmType::KGroupedContiguous,
         .kernel_type = KernelType::KernelNoSF,
@@ -130,13 +142,13 @@ static void sm100_bf16_mega_moe_wgrad_1sm(
                 .block_m = kBlockM,
                 .block_n = kBlockN,
                 .block_k = kBlockK,
-                .cluster_m = 1,
+                .cluster_m = kClusterM,
                 .cluster_n = 1,
             },
         .storage_config =
             StorageConfig{
                 .load_block_m = kBlockM,
-                .load_block_n = kBlockN,
+                .load_block_n = kBlockN / kClusterM,
                 .store_block_m = kBlockM,
                 .store_block_n = kStoreBlockN,
                 .swizzle_a_mode = kSwizzle,
@@ -151,7 +163,7 @@ static void sm100_bf16_mega_moe_wgrad_1sm(
         .launch_config =
             LaunchConfig{
                 .num_sms = num_sms,
-                .num_sms_per_cluster = 1,
+                .num_sms_per_cluster = kClusterM,
                 .num_threads = num_threads,
                 .num_tma_threads = 32,
                 .num_math_threads = 32,
@@ -165,7 +177,7 @@ static void sm100_bf16_mega_moe_wgrad_1sm(
         kBlockM, kBlockK, static_cast<int>(a.stride(0)), 1, kSwizzle);
     const auto tensor_map_b = make_tma_b_desc(
         cute::UMMA::Major::MN, b, n, pool_rows_b,
-        kBlockN, kBlockK, static_cast<int>(b.stride(0)), 1, kSwizzle);
+        kBlockN / kClusterM, kBlockK, static_cast<int>(b.stride(0)), 1, kSwizzle);
     // Upstream K-grouped epilogues address [N, M, group] with a 3D TMA
     // store. A flattened 2D descriptor compiles but traps on the first store.
     const auto tensor_map_d = make_tma_3d_desc(
@@ -177,7 +189,7 @@ static void sm100_bf16_mega_moe_wgrad_1sm(
         .gemm_desc = desc,
         .gemm_config = config,
         .options =
-            make_mega_moe_launch_options(num_sms, num_threads, kSmemSize, 1),
+            make_mega_moe_launch_options(num_sms, num_threads, kSmemSize, kClusterM),
         .grouped_layout = padded_expert_counts.data_ptr(),
         .tensor_map_a = tensor_map_a,
         .tensor_map_b = tensor_map_b,
