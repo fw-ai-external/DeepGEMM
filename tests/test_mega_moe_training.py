@@ -288,6 +288,40 @@ def _dequant_weight_fp4(w_bf16: torch.Tensor, gran_k: int = 32) -> torch.Tensor:
 
 # TODO: skip the test for SM90
 # noinspection PyUnboundLocalVariable,PyShadowingNames
+_SM_HOLDER_SRC = r'''
+#include <torch/extension.h>
+#include <ATen/cuda/CUDAContext.h>
+__global__ void spin_k(const int* flag, int target) {
+    extern __shared__ char smem[];
+    if (threadIdx.x == 0) {
+        smem[0] = 1;
+        unsigned long long t0, t;
+        asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t0));
+        while (*(volatile const int*)flag < target) {
+            asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
+            if (t - t0 > 3000000000ull) break;
+            __nanosleep(500);
+        }
+    }
+}
+void spin(torch::Tensor flag, int64_t target, int64_t num_blocks) {
+    const int smem = 200 * 1024;
+    cudaFuncSetAttribute(spin_k, cudaFuncAttributeMaxDynamicSharedMemorySize, smem);
+    spin_k<<<num_blocks, 32, smem, at::cuda::getCurrentCUDAStream()>>>(
+        flag.data_ptr<int>(), (int)target);
+}
+'''
+
+
+def _sm_holder():
+    # Occupies whole SMs until the host releases them, like a comm kernel.
+    from torch.utils.cpp_extension import load_inline
+    return load_inline(
+        'mega_moe_sm_holder',
+        cpp_sources='void spin(torch::Tensor flag, int64_t target, int64_t num_blocks);',
+        cuda_sources=_SM_HOLDER_SRC, functions=['spin'], verbose=False)
+
+
 def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
     rank_idx, num_ranks, group = init_dist(local_rank, num_local_ranks)
     torch.manual_seed(rank_idx)
@@ -1742,7 +1776,7 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
              (intermediate_hidden // 128) +
              ((2 * intermediate_hidden) // 64) *
              (hidden // 128)) +
-            2)
+            2 + 32)
         grid_sync_counter = torch.zeros(
             num_grid_states, dtype=torch.int, device='cuda')
         metadata_before_backward = buffer.token_src_metadata.clone()
@@ -2555,6 +2589,74 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
             'native FireTitan gradient similarity below 0.999: '
             f'{similarity_failures}; mismatches={gradient_mismatches}')
 
+    def check_comm_claim_backward(
+        initial_grad_ye, ref_outputs, allocate_outputs, run_backward,
+    ):
+        # Claimed work must reproduce every output bit of the static split,
+        # across repeated launches and while other kernels hold SMs.
+        names = ('grad_h', 'grad_gate_up', 'h_act', 'h_weighted',
+                 'x_pool', 'grad_x_pool', 'grad_ye')
+        ref_planes = buffer.backward_grad_y.clone()
+        ref_route = buffer.backward_grad_route.clone()
+        holder = _sm_holder() if args.comm_claim_holds else None
+        side = torch.cuda.Stream()
+        flag = torch.zeros(1, dtype=torch.int32, device='cuda')
+        tick = 0
+        holds = [0] + [int(v) for v in args.comm_claim_holds.split(',') if v]
+        for hold in holds:
+            hold += 8 if hold and rank_idx % 2 else 0
+            times = []
+            for rep in range(4):
+                outputs = allocate_outputs(initial_grad_ye)
+                torch.cuda.synchronize()
+                group.barrier()
+                tick += 1
+                if hold:
+                    side.wait_stream(torch.cuda.current_stream())
+                    with torch.cuda.stream(side):
+                        holder.spin(flag, tick, hold)
+                    torch.cuda._sleep(200000)
+                start = torch.cuda.Event(enable_timing=True)
+                end = torch.cuda.Event(enable_timing=True)
+                start.record()
+                run_backward(
+                    outputs, comm_claim=True, rank_uniform_block_m=True)
+                end.record()
+                flag.fill_(tick)
+                torch.cuda.synchronize()
+                group.barrier()
+                times.append(start.elapsed_time(end))
+                for name in names:
+                    assert torch.equal(outputs[name], ref_outputs[name]), (
+                        f'comm_claim changed {name} (hold={hold}, rep={rep})')
+                assert torch.equal(buffer.backward_grad_y, ref_planes), (
+                    f'comm_claim changed grad-x planes (hold={hold}, rep={rep})')
+                assert torch.equal(buffer.backward_grad_route, ref_route), (
+                    f'comm_claim changed route planes (hold={hold}, rep={rep})')
+                assert int(outputs['grid'][-32:].abs().sum()) == 0, (
+                    'comm_claim left claim counters dirty')
+            print(f'rank{rank_idx} comm_claim hold={hold} '
+                  f'ms={sorted(times)[len(times) // 2]:.3f} '
+                  f'all={[round(t, 2) for t in times]}', flush=True)
+        times = []
+        for rep in range(4):
+            outputs = allocate_outputs(initial_grad_ye)
+            torch.cuda.synchronize()
+            group.barrier()
+            start = torch.cuda.Event(enable_timing=True)
+            end = torch.cuda.Event(enable_timing=True)
+            start.record()
+            run_backward(outputs, rank_uniform_block_m=True)
+            end.record()
+            torch.cuda.synchronize()
+            group.barrier()
+            times.append(start.elapsed_time(end))
+            for name in names:
+                assert torch.equal(outputs[name], ref_outputs[name]), (
+                    f'stock after comm_claim changed {name}')
+        print(f'rank{rank_idx} stock ms={sorted(times)[len(times) // 2]:.3f}',
+              flush=True)
+
     def run_fp8_fp4_route_backward_test():
         assert args.activation == 'swiglu'
         assert saved_l1_preact is not None
@@ -2618,7 +2720,7 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
              (intermediate_hidden // 128) +
              ((2 * intermediate_hidden) // 64) *
              (hidden // 128)) +
-            2)
+            2 + 32)
 
         def allocate_outputs(grad_ye_input=None):
             return {
@@ -2787,9 +2889,20 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
             initial_grad_ye = torch.randn(
                 (pool_rows, hidden),
                 dtype=torch.bfloat16, device='cuda')
+            fwd_gate_up = saved_l1_preact[active_rows].clone()
             default_outputs = allocate_outputs(initial_grad_ye)
             explicit_outputs = allocate_outputs(initial_grad_ye)
             run_backward(default_outputs)
+            # The L1 replay must reproduce the forward pre-activation bits,
+            # and the prepared path that skips it must match the replay path.
+            assert torch.equal(saved_l1_preact[active_rows], fwd_gate_up)
+            gup_outputs = allocate_outputs(initial_grad_ye)
+            run_backward(gup_outputs, gate_up_prepared=True)
+            for name in ('grad_h', 'grad_gate_up', 'h_act', 'h_weighted',
+                         'x_pool', 'grad_x_pool', 'grad_ye'):
+                assert torch.equal(default_outputs[name][active_rows],
+                                   gup_outputs[name][active_rows]), (
+                    f'gate_up_prepared changed {name}')
             run_backward(
                 explicit_outputs,
                 route_weight_mode=(
@@ -2808,6 +2921,10 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
                 explicit_outputs['h_act'][active_rows])
             assert_direct_route_plane(expected_grad_route)
             combine_outputs = explicit_outputs
+            if args.test_comm_claim and num_ranks > 1:
+                check_comm_claim_backward(
+                    initial_grad_ye, explicit_outputs,
+                    allocate_outputs, run_backward)
 
         # Shared BF16/MXFP4 combine-only coverage, independent of wgrad.
         direct_planes = torch.as_strided(
@@ -3302,6 +3419,10 @@ if __name__ == '__main__':
         help='Match production training: save preactivation only (and post-down output when needed)')
     parser.set_defaults(save_forward_stages=True)
     parser.add_argument('--test-backward', action='store_true', help='Validate BF16 dgrad and grouped wgrad')
+    parser.add_argument('--test-comm-claim', action='store_true',
+                        help='Check MXFP4 backward comm_claim against the static split')
+    parser.add_argument('--comm-claim-holds', type=str, default='',
+                        help='Comma-separated SM counts held by a side kernel during comm_claim')
     parser.add_argument(
         '--python-numerical-correction',
         action='store_true',
