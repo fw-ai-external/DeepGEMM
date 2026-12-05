@@ -923,8 +923,14 @@ def fp8_fp4_mega_moe_backward_dgrad_swiglu(
     grad_route_output: Optional[torch.Tensor] = None,
     rank_uniform_block_m: bool = False,
     comm_claim: bool = False,
+    kernel_trace: Optional[torch.Tensor] = None,
+    gate_up_prepared: bool = False,
 ) -> None:
     """Run the production L1 replay, dgrad/SwiGLU, and grad-x dispatch.
+
+    With gate_up_prepared, gate_up_output already holds the forward's saved
+    L1 pre-activation (saved_l1_preact) and the kernel skips the L1 replay.
+    The forward and the replay produce the same bits.
 
     With comm_claim, every phase takes work from workspace counters instead
     of a static CTA split and grid barriers, so the launch finishes even when
@@ -1044,6 +1050,8 @@ def fp8_fp4_mega_moe_backward_dgrad_swiglu(
         down_unweighted_output,
         grad_route_output,
         comm_claim,
+        kernel_trace,
+        gate_up_prepared,
     )
 
 

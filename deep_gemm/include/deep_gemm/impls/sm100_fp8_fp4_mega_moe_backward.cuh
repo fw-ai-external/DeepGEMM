@@ -1751,7 +1751,8 @@ template <
     uint32_t kNumThreads =
         kNumNonEpilogueThreads + kNumEpilogueThreads +
         768,
-    bool kConsumeDyBlocks = false, int kSplitPhase = 0, bool kCommClaim = false>
+    bool kConsumeDyBlocks = false, int kSplitPhase = 0, bool kCommClaim = false,
+    bool kGateUpPrepared = false>
 __device__ __forceinline__ void
 sm100_fp8_fp4_mega_moe_backward_wave_impl_body(
     const int* expert_counts,
@@ -1915,6 +1916,11 @@ sm100_fp8_fp4_mega_moe_backward_wave_impl_body(
         kDirectRemoteGradX && !kWriteGradXPool && kClearWgradPadding &&
         kVectorizedGradXStore && !kWideGradXStore;
     constexpr bool kRegisterW2Epilogue = kRegisterW13Epilogue;
+    DG_STATIC_ASSERT(!kGateUpPrepared || (!kBF16Mode && kSplitPhase == 0 && !kConsumeDyBlocks),
+                     "Prepared gate/up only skips the MXFP4 L1 replay");
+    // MXFP4 W2 SwiGLU epilogue: each warpgroup owns disjoint row slices of the
+    // accumulator, so no smem staging or epilogue-wide named barrier.
+    constexpr bool kRegW2Fp4 = !kBF16Mode && !kRegisterW2Epilogue;
     // Private phase4 changes only the W13 logical M tile. Physical expert
     // prefixes, token metadata, W2/dY and remote publication retain BLOCK_M
     // (240, or the EP8 trainer's 192); only W13 logical tasks use256.
@@ -2729,6 +2735,9 @@ sm100_fp8_fp4_mega_moe_backward_wave_impl_body(
     // Every role walks this deterministic schedule independently.  Pool offsets
     // are prefixes of ceil(count/BLOCK_M), matching the forward MegaMoE layout.
     const auto for_each_block = [&](const auto& func) {
+        // The caller supplied the forward's exact gate/up: skip the replay.
+        if constexpr (kGateUpPrepared)
+            return;
         if constexpr (kCommClaim) {
             cc_ring_consume(func);
             return;
@@ -2967,7 +2976,7 @@ sm100_fp8_fp4_mega_moe_backward_wave_impl_body(
         }
     } else if (warp_idx == 3) {
         cutlass::arch::warpgroup_reg_dealloc<kNumProducerRegisters>();
-        if constexpr (kCommClaim) {
+        if constexpr (kCommClaim && !kGateUpPrepared) {
             if (is_leader_cta)
                 cc_ring_produce(cc_counters + kCcRecClaim, kNumBlockNs, BLOCK_M);
         }
@@ -3281,6 +3290,45 @@ sm100_fp8_fp4_mega_moe_backward_wave_impl_body(
                     num_tokens - m_block_idx * BLOCK_M, BLOCK_M);
                 const uint32_t pool_block =
                     pool_block_offset + m_block_idx;
+                if constexpr (!kBF16Mode) {
+                    // 16 FP8 values share one UE8M0 byte (32-column group).
+                    // Same per-element math as the scalar loop below.
+                    constexpr uint32_t kVec = 16;
+                    constexpr uint32_t kVecsPerRow = kHidden / kVec;
+                    for (uint32_t linear = x_thread_idx;
+                         linear < BLOCK_M * kVecsPerRow;
+                         linear += kNumXPoolThreads) {
+                        const uint32_t row = linear / kVecsPerRow;
+                        const uint32_t col = (linear - row * kVecsPerRow) * kVec;
+                        const uint32_t pool_row = pool_block * BLOCK_M + row;
+                        uint4 out[2] = {make_uint4(0u, 0u, 0u, 0u), make_uint4(0u, 0u, 0u, 0u)};
+                        if (row < valid_m) {
+                            if (pool_row >= num_acts_rows) {
+                                asm volatile("trap;");
+                            }
+                            const uint32_t sf_token =
+                                pool_block * SF_BLOCK_M + (row & ~127u) +
+                                (row & 31u) * 4 + ((row >> 5) & 3u);
+                            const uint32_t packed_sf =
+                                acts_sf_ptr[(col / 128) * acts_sf_stride + sf_token];
+                            const uint32_t scale_bits =
+                                ((packed_sf >> (((col / 32) & 3u) * 8)) & 0xffu) << 23;
+                            const float scale = *reinterpret_cast<const float*>(&scale_bits);
+                            const uint4 raw = *reinterpret_cast<const uint4*>(
+                                acts_ptr + static_cast<uint64_t>(pool_row) * kHidden + col);
+                            const auto* fp8 = reinterpret_cast<const cutlass::float_e4m3_t*>(&raw);
+                            auto* bf16 = reinterpret_cast<cd_dtype_t*>(out);
+                            #pragma unroll
+                            for (uint32_t i = 0; i < kVec; ++i)
+                                bf16[i] = cd_dtype_t(static_cast<float>(fp8[i]) * scale);
+                        }
+                        auto* dst = reinterpret_cast<uint4*>(
+                            x_pool_output + static_cast<uint64_t>(pool_row) * kHidden + col);
+                        dst[0] = out[0];
+                        dst[1] = out[1];
+                    }
+                    continue;
+                }
                 for (uint32_t linear = x_thread_idx;
                      linear < BLOCK_M * kHidden;
                      linear += kNumXPoolThreads) {
@@ -3553,7 +3601,8 @@ sm100_fp8_fp4_mega_moe_backward_wave_impl_body(
             // before dgrad. Each rank finishes its pulls before the barrier
             // that lets peers clear and reuse their combine planes.
             if (threadIdx.x == 0) {
-                cc_wait_count(kCcRecDone, cc_total_blocks(BLOCK_M, kNumBlockNs));
+                if constexpr (!kGateUpPrepared)
+                    cc_wait_count(kCcRecDone, cc_total_blocks(BLOCK_M, kNumBlockNs));
                 cc_wait_count(kCcPullDone, cc_total_tokens());
                 cc_rank_barrier_once(1);
             }
@@ -3797,30 +3846,26 @@ sm100_fp8_fp4_mega_moe_backward_wave_impl_body(
                 [&](const uint32_t& expert_idx, const uint32_t&,
                     const uint32_t&, const uint32_t& n_block_idx,
                     const uint32_t&) {
+                    // Check every K tile's dequant-ready state once per block, one lane per
+                    // tile, instead of one serialized acquire per K step in the TMA loop.
+                    if constexpr (kCommClaim || !kBF16Mode) {
+                        for (uint32_t k = lane_idx; k < kHidden / DGRAD_BLOCK_K; k += 32) {
+                            const uint32_t weight_tile_idx =
+                                (expert_idx * (kHidden / DGRAD_BLOCK_K) + k) * kNumDgradBlockNs + n_block_idx;
+                            comm::wait_until([&]() {
+                                return ptx::ld_acq(weight_tile_states + weight_tile_idx) == launch_epoch;
+                            }, [&]() {
+                                printf("DeepGEMM backward W2 tile timeout: rank=%d, tile=%u%c",
+                                       backward_sym_buffer.rank_idx, weight_tile_idx, 10);
+                            });
+                        }
+                        __syncwarp();
+                        asm volatile("fence.proxy.async.global;" ::: "memory");
+                    }
                     #pragma unroll 1
                     for (uint32_t k_block_idx = 0;
                          k_block_idx < kHidden / DGRAD_BLOCK_K;
                          advance_pipeline(k_block_idx)) {
-                        const uint32_t weight_tile_idx =
-                            (expert_idx *
-                                 (kHidden / DGRAD_BLOCK_K) +
-                             k_block_idx) *
-                                kNumDgradBlockNs +
-                            n_block_idx;
-                        if constexpr (kCommClaim) {
-                            comm::wait_until([&]() {
-                                return ptx::ld_acq(weight_tile_states + weight_tile_idx) == launch_epoch;
-                            }, [&]() {
-                                printf("DeepGEMM backward claim W2 tile timeout: rank=%d, tile=%u%c",
-                                       backward_sym_buffer.rank_idx, weight_tile_idx, 10);
-                            });
-                        } else if constexpr (!kBF16Mode) {
-                            while (ptx::ld_acq(
-                                       weight_tile_states +
-                                       weight_tile_idx) !=
-                                   launch_epoch) {
-                            }
-                        }
                         constexpr bool weight_tile_ready = true;
                         empty_barriers[stage_idx]->wait(phase ^ 1);
                         if (weight_tile_ready) {
@@ -4133,7 +4178,123 @@ sm100_fp8_fp4_mega_moe_backward_wave_impl_body(
                     const uint32_t effective_m =
                         math::align(valid_m, 16u);
 
-                    if constexpr (kRegisterW2Epilogue) {
+                    if constexpr (kRegW2Fp4) {
+                        // Every epilogue warpgroup owns disjoint 16-row slices; no smem staging
+                        // and no epilogue-wide named barrier. Element math is the parent's.
+                        constexpr uint32_t kGroups = kNumDgradEpilogueThreads / 128;
+                        const uint32_t group = epilogue_warp_idx / 4;
+                        const uint32_t warp = epilogue_warp_idx % 4;
+                        const bool has_activation_clamp = activation_limit > 0.0f;
+                        for (uint32_t s = group; s < effective_m / STORE_BLOCK_M; s += kGroups) {
+                            #pragma unroll
+                            for (uint32_t i = 0; i < STORE_BLOCK_M / 8; ++i) {
+                                const uint32_t addr = accum_stage * UMMA_N + s * STORE_BLOCK_M + i * 8;
+                                uint32_t values[8];
+                                cute::SM100_TMEM_LOAD_16dp256b1x::copy(
+                                    addr, values[0], values[1], values[2], values[3]);
+                                cute::SM100_TMEM_LOAD_16dp256b1x::copy(
+                                    addr | 0x00100000, values[4], values[5], values[6], values[7]);
+                                cutlass::arch::fence_view_async_tmem_load();
+                                uint32_t packed[4];
+                                #pragma unroll
+                                for (uint32_t r = 0; r < 4; ++r) {
+                                    const uint32_t value = math::cast_into_bf16_and_pack(values[2*r], values[2*r+1]);
+                                    const uint32_t peer = __shfl_xor_sync(0xffffffffu, value, 4);
+                                    packed[r] = (lane_idx & 4)
+                                        ? __byte_perm(peer, value, 0x7632)
+                                        : __byte_perm(value, peer, 0x5410);
+                                }
+                                const uint32_t first_row = s * STORE_BLOCK_M + i * 8 + 2 * (lane_idx % 4);
+                                const uint32_t first_col = n_block_idx * BLOCK_N + warp * 32 +
+                                    2 * (lane_idx / 8) + ((lane_idx & 4) ? 8 : 0);
+                                #pragma unroll
+                                for (uint32_t k = 0; k < 2; ++k) {
+                                    const uint32_t p0 = packed[2*k], p1 = packed[2*k+1];
+                                    const uint32_t sent = (lane_idx & 4) ? p0 : p1;
+                                    const uint32_t peer = __shfl_xor_sync(0xffffffffu, sent, 4);
+                                    const uint32_t q0 = (lane_idx & 4) ? peer : p0;
+                                    const uint32_t q1 = (lane_idx & 4) ? p1 : peer;
+                                    #pragma unroll
+                                    for (uint32_t j = 0; j < 2; ++j) {
+                                        const uint32_t local_m = first_row + j;
+                                        if (local_m >= valid_m) continue;
+                                        const uint32_t pool_row = (pool_block_offset + m_block_idx) * BLOCK_M + local_m;
+                                        const uint32_t hidden_col = first_col + k * 16;
+                                        const uint32_t gate_col = (hidden_col / 8) * 16 + (hidden_col & 7);
+                                        const uint64_t row_offset = static_cast<uint64_t>(pool_row) * kIntermediateHidden + hidden_col;
+                                        const uint64_t act_row = static_cast<uint64_t>(pool_row) * (2*kIntermediateHidden);
+                                        const uint32_t dh_pair = j ? q1 : q0;
+                                        const uint32_t gate_pair = *reinterpret_cast<const uint32_t*>(gate_up_output + act_row + gate_col);
+                                        const uint32_t up_pair = *reinterpret_cast<const uint32_t*>(gate_up_output + act_row + gate_col + 8);
+                                        const float route_weight =
+                                            route_weights_fp32 != nullptr
+                                            ? route_weights_fp32[pool_row]
+                                            : static_cast<float>(route_weights[pool_row]);
+                                        uint32_t h_pair = 0, hw_pair = 0, dg_pair = 0, du_pair = 0;
+                                        #pragma unroll
+                                        for (uint32_t half = 0; half < 2; ++half) {
+                                            const cd_dtype_t grad_h_w2 = reinterpret_cast<const cd_dtype_t*>(&dh_pair)[half];
+                                            const cd_dtype_t grad_h_bf16 =
+                                                kRouteWeightMode == RouteWeightMode::PostDown
+                                                ? grad_h_w2
+                                                : cd_dtype_t(static_cast<float>(grad_h_w2) * route_weight);
+                                            const float grad_h = static_cast<float>(grad_h_bf16);
+                                            const float gate_unclamped = static_cast<float>(reinterpret_cast<const cd_dtype_t*>(&gate_pair)[half]);
+                                            const float up_unclamped = static_cast<float>(reinterpret_cast<const cd_dtype_t*>(&up_pair)[half]);
+                                            const bool gate_in_range = !has_activation_clamp || gate_unclamped <= activation_limit;
+                                            const bool up_in_range = !has_activation_clamp ||
+                                                (up_unclamped >= -activation_limit && up_unclamped <= activation_limit);
+                                            const float gate = has_activation_clamp
+                                                ? cute::min(gate_unclamped, activation_limit) : gate_unclamped;
+                                            const float up = has_activation_clamp
+                                                ? cute::min(cute::max(up_unclamped, -activation_limit), activation_limit)
+                                                : up_unclamped;
+                                            float z;
+                                            float dz_dgate;
+                                            if constexpr (kActivationType == ActivationType::GeGLU) {
+                                                constexpr float kAlpha = 1.5957691216057308f;
+                                                constexpr float kBeta = 0.044715f;
+                                                constexpr float kThreeBeta = 0.134145f;
+                                                const float gate_sq = __fmul_rn(gate, gate);
+                                                z = __fmul_rn(__fmul_rn(kAlpha, gate), __fadd_rn(1.0f, __fmul_rn(kBeta, gate_sq)));
+                                                dz_dgate = __fmul_rn(kAlpha, __fadd_rn(1.0f, __fmul_rn(kThreeBeta, gate_sq)));
+                                            } else {
+                                                z = gate;
+                                                dz_dgate = 1.0f;
+                                            }
+                                            const float neg_exp = __expf(-z);
+                                            const float denom = __fadd_rn(1.0f, neg_exp);
+                                            const float sig = 1.0f / denom;
+                                            const float activated_gate = __fmul_rn(gate, sig);
+                                            const cd_dtype_t h_act_bf16 = cd_dtype_t(__fmul_rn(activated_gate, up));
+                                            const float one_minus_sig = __fsub_rn(1.0f, sig);
+                                            const float gate_sig = __fmul_rn(gate, sig);
+                                            const float activation_grad = __fadd_rn(
+                                                sig, __fmul_rn(__fmul_rn(gate_sig, one_minus_sig), dz_dgate));
+                                            const cd_dtype_t grad_gate_bf16 = cd_dtype_t(
+                                                gate_in_range ? __fmul_rn(__fmul_rn(grad_h, up), activation_grad) : 0.0f);
+                                            const cd_dtype_t grad_up_bf16 = cd_dtype_t(
+                                                up_in_range ? __fmul_rn(grad_h, activated_gate) : 0.0f);
+                                            const cd_dtype_t h_weighted_bf16 =
+                                                kRouteWeightMode == RouteWeightMode::PostDown
+                                                ? h_act_bf16
+                                                : cd_dtype_t(__fmul_rn(static_cast<float>(h_act_bf16), route_weight));
+                                            h_pair |= static_cast<uint32_t>(*reinterpret_cast<const uint16_t*>(&h_act_bf16)) << (16*half);
+                                            hw_pair |= static_cast<uint32_t>(*reinterpret_cast<const uint16_t*>(&h_weighted_bf16)) << (16*half);
+                                            dg_pair |= static_cast<uint32_t>(*reinterpret_cast<const uint16_t*>(&grad_gate_bf16)) << (16*half);
+                                            du_pair |= static_cast<uint32_t>(*reinterpret_cast<const uint16_t*>(&grad_up_bf16)) << (16*half);
+                                        }
+                                        // Parent store order: grad_h, h_act, h_weighted, grad_gate, grad_up.
+                                        *reinterpret_cast<uint32_t*>(grad_h_output + row_offset) = dh_pair;
+                                        *reinterpret_cast<uint32_t*>(h_act_output + row_offset) = h_pair;
+                                        *reinterpret_cast<uint32_t*>(h_weighted_output + row_offset) = hw_pair;
+                                        *reinterpret_cast<uint32_t*>(grad_gate_up_output + act_row + hidden_col) = dg_pair;
+                                        *reinterpret_cast<uint32_t*>(grad_gate_up_output + act_row + kIntermediateHidden + hidden_col) = du_pair;
+                                    }
+                                }
+                            }
+                        }
+                    } else if constexpr (kRegisterW2Epilogue) {
                         // Six independent warpgroups own disjoint row slices.
                         // Every epilogue thread still releases the original TMEM slot.
                         constexpr uint32_t kGroups = kNumDgradEpilogueThreads / 128;
@@ -5803,6 +5964,23 @@ sm100_fp8_fp4_mega_moe_backward_wave_impl_body(
                         const uint32_t&
                             n_block_idx,
                         const uint32_t&) {
+                        // One acquire per K tile, spread over the lanes, before the TMA loop.
+                        if constexpr (kCommClaim || !kBF16Mode) {
+                            constexpr uint32_t kNumW13K = (2 * kIntermediateHidden) / DGRAD_BLOCK_K;
+                            for (uint32_t k = lane_idx; k < kNumW13K; k += 32) {
+                                const uint32_t weight_tile_idx =
+                                    (expert_idx * kNumW13K + k) * kNumW13DgradBlockNs + n_block_idx;
+                                comm::wait_until([&]() {
+                                    return ptx::ld_acq(weight_tile_states + kNumW2WeightTileStates +
+                                                       weight_tile_idx) == w13_launch_epoch;
+                                }, [&]() {
+                                    printf("DeepGEMM backward W13 tile timeout: rank=%d, tile=%u%c",
+                                           backward_sym_buffer.rank_idx, weight_tile_idx, 10);
+                                });
+                            }
+                            __syncwarp();
+                            asm volatile("fence.proxy.async.global;" ::: "memory");
+                        }
                         #pragma unroll
                         for (uint32_t split_idx = 0;
                              split_idx <
@@ -5834,22 +6012,6 @@ sm100_fp8_fp4_mega_moe_backward_wave_impl_body(
                                          global_k_block_idx) *
                                             kNumW13DgradBlockNs +
                                         n_block_idx;
-                                if constexpr (kCommClaim) {
-                                    comm::wait_until([&]() {
-                                        return ptx::ld_acq(weight_tile_states + kNumW2WeightTileStates +
-                                                           weight_tile_idx) == w13_launch_epoch;
-                                    }, [&]() {
-                                        printf("DeepGEMM backward claim W13 tile timeout: rank=%d, tile=%u%c",
-                                               backward_sym_buffer.rank_idx, weight_tile_idx, 10);
-                                    });
-                                } else if constexpr (!kBF16Mode) {
-                                    while (ptx::ld_acq(
-                                               weight_tile_states +
-                                               kNumW2WeightTileStates +
-                                               weight_tile_idx) !=
-                                           w13_launch_epoch) {
-                                    }
-                                }
                                 empty_barriers[stage_idx]
                                     ->wait(phase ^ 1);
                                 if (cute::elect_one_sync()) {
@@ -6870,7 +7032,8 @@ template <
     uint32_t kNumThreads =
         kNumNonEpilogueThreads + kNumEpilogueThreads +
         768,
-    bool kConsumeDyBlocks = false, int kSplitPhase = 0, bool kCommClaim = false>
+    bool kConsumeDyBlocks = false, int kSplitPhase = 0, bool kCommClaim = false,
+    bool kGateUpPrepared = false>
 CUTLASS_GLOBAL __launch_bounds__(kNumThreads, 1) void
 sm100_fp8_fp4_mega_moe_backward_wave_impl(
     const int* expert_counts,
@@ -6933,7 +7096,7 @@ sm100_fp8_fp4_mega_moe_backward_wave_impl(
         kWriteGradXPool, kClearWgradPadding, kComputeRouteGrad, kTraceKernel,
         kVectorizedGradXStore, kWideGradXStore, kSituBeta, kSituLinearBeta,
         kSeparateW13, kNumNonEpilogueThreads, kNumEpilogueThreads, kNumThreads,
-        kConsumeDyBlocks, kSplitPhase, kCommClaim>(
+        kConsumeDyBlocks, kSplitPhase, kCommClaim, kGateUpPrepared>(
         expert_counts, backward_sym_buffer, backward_workspace, backward_grad_y,
         backward_x, backward_topk_weights, backward_grad_route, token_src_metadata,
         num_topk, num_pool_rows, num_acts_rows, acts_sf_stride,
@@ -6980,7 +7143,8 @@ template <
     uint32_t kNumThreads =
         kNumNonEpilogueThreads + kNumEpilogueThreads +
         768,
-    bool kConsumeDyBlocks = false, int kSplitPhase = 0, bool kCommClaim = false>
+    bool kConsumeDyBlocks = false, int kSplitPhase = 0, bool kCommClaim = false,
+    bool kGateUpPrepared = false>
 CUTLASS_GLOBAL __maxnreg__(56) void
 sm100_fp8_fp4_mega_moe_backward_wave_impl_pipeline(
     const int* expert_counts,
@@ -7043,7 +7207,7 @@ sm100_fp8_fp4_mega_moe_backward_wave_impl_pipeline(
         kWriteGradXPool, kClearWgradPadding, kComputeRouteGrad, kTraceKernel,
         kVectorizedGradXStore, kWideGradXStore, kSituBeta, kSituLinearBeta,
         kSeparateW13, kNumNonEpilogueThreads, kNumEpilogueThreads, kNumThreads,
-        kConsumeDyBlocks, kSplitPhase, kCommClaim>(
+        kConsumeDyBlocks, kSplitPhase, kCommClaim, kGateUpPrepared>(
         expert_counts, backward_sym_buffer, backward_workspace, backward_grad_y,
         backward_x, backward_topk_weights, backward_grad_route, token_src_metadata,
         num_topk, num_pool_rows, num_acts_rows, acts_sf_stride,

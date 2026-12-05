@@ -2889,9 +2889,20 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
             initial_grad_ye = torch.randn(
                 (pool_rows, hidden),
                 dtype=torch.bfloat16, device='cuda')
+            fwd_gate_up = saved_l1_preact[active_rows].clone()
             default_outputs = allocate_outputs(initial_grad_ye)
             explicit_outputs = allocate_outputs(initial_grad_ye)
             run_backward(default_outputs)
+            # The L1 replay must reproduce the forward pre-activation bits,
+            # and the prepared path that skips it must match the replay path.
+            assert torch.equal(saved_l1_preact[active_rows], fwd_gate_up)
+            gup_outputs = allocate_outputs(initial_grad_ye)
+            run_backward(gup_outputs, gate_up_prepared=True)
+            for name in ('grad_h', 'grad_gate_up', 'h_act', 'h_weighted',
+                         'x_pool', 'grad_x_pool', 'grad_ye'):
+                assert torch.equal(default_outputs[name][active_rows],
+                                   gup_outputs[name][active_rows]), (
+                    f'gate_up_prepared changed {name}')
             run_backward(
                 explicit_outputs,
                 route_weight_mode=(

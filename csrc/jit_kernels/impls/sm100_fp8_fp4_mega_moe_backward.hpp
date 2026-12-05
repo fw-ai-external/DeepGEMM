@@ -272,6 +272,7 @@ public:
         bool consume_dy_blocks = false;
         int backward_phase = 0;
         bool comm_claim = false;
+        bool gate_up_prepared = false;
         deep_jit::cuda::LaunchOptions launch_args;
     };
 
@@ -305,7 +306,7 @@ static void __instantiate_kernel() {{
             {},
             {},
             {},
-            {}, {}, {}, {}, 128, 128, {}, {}, {}, {}
+            {}, {}, {}, {}, 128, 128, {}, {}, {}, {}, {}
         >);
 }};
 )",
@@ -341,7 +342,8 @@ static void __instantiate_kernel() {{
             args.separate_w13 ? "true" : "false",
             args.launch_args.block_dim->x,
             args.consume_dy_blocks ? "true" : "false", args.backward_phase,
-            args.comm_claim ? "true" : "false");
+            args.comm_claim ? "true" : "false",
+            args.gate_up_prepared ? "true" : "false");
     }
 
     static void launch(const auto& kernel, const Args& args) {
@@ -443,7 +445,9 @@ static void sm100_fp8_fp4_mega_moe_backward_dgrad_swiglu(
         std::nullopt,
     const std::optional<torch::Tensor>& grad_route_output =
         std::nullopt,
-    const bool& comm_claim = false) {
+    const bool& comm_claim = false,
+    const std::optional<torch::Tensor>& kernel_trace = std::nullopt,
+    const bool& gate_up_prepared = false) {
     constexpr int block_n = 128;
     constexpr int block_k = 128;
     constexpr int dgrad_block_k = 64;
@@ -915,16 +919,29 @@ static void sm100_fp8_fp4_mega_moe_backward_dgrad_swiglu(
         .clear_wgrad_padding = clear_wgrad_padding,
         .compute_route_grad =
             grad_route_output.has_value(),
+        .trace_kernel = kernel_trace.has_value(),
+        .kernel_trace = kernel_trace.has_value()
+            ? reinterpret_cast<uint64_t*>(kernel_trace->data_ptr<int64_t>())
+            : nullptr,
         .comm_claim = comm_claim,
+        .gate_up_prepared = gate_up_prepared,
         .launch_args = make_mega_moe_launch_options(
             num_sms, 1024, smem_size, 2),
     };
+    if (kernel_trace.has_value()) {
+        DG_HOST_ASSERT(kernel_trace->is_cuda() && kernel_trace->is_contiguous());
+        DG_HOST_ASSERT(kernel_trace->scalar_type() == torch::kInt64);
+        DG_HOST_ASSERT(kernel_trace->dim() == 3 && kernel_trace->size(0) == 22 &&
+                       kernel_trace->size(1) == num_sms && kernel_trace->size(2) == 5);
+    }
     const auto code =
         SM100FP8FP4MegaMoEBackwardWaveRuntime::generate(args);
     const auto runtime = jit->compile(std::format(
-        "sm100_fp8_fp4_mega_moe_backward_dgrad_swiglu_{}_r{}{}",
+        "sm100_fp8_fp4_mega_moe_backward_dgrad_swiglu_{}_r{}{}{}{}",
         route_weight_mode,
-        grad_route_output.has_value(), comm_claim ? "_cc" : ""), code);
+        grad_route_output.has_value(), comm_claim ? "_cc" : "",
+        gate_up_prepared ? "_gup" : "",
+        kernel_trace.has_value() ? "_trace" : ""), code);
     SM100FP8FP4MegaMoEBackwardWaveRuntime::launch(runtime, args);
 }
 
