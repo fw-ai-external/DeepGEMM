@@ -3425,8 +3425,19 @@ sm100_fp8_fp4_mega_moe_backward_wave_impl_body(
 
     {
         const auto clear_wgrad_padding_rows = [&](const uint32_t pad_slot, const uint32_t pad_num_slots) {
+            // Zero the padding rows of each expert's last pool block: grad_ye
+            // (kHidden), h_weighted (H) and grad_gate_up (2H) columns. Each
+            // block's rows are spread over every slot in 16-byte stores, so no
+            // single CTA serializes a whole block (the old per-block owner
+            // left a ~0.6 ms tail on the few CTAs that drew a block).
+            constexpr uint32_t kVec = 8;  // BF16 values per 16-byte store
+            DG_STATIC_ASSERT(kHidden % kVec == 0 && kIntermediateHidden % kVec == 0,
+                             "padding clear needs 16-byte aligned rows");
+            constexpr uint32_t kYeVecs = kHidden / kVec;
+            constexpr uint32_t kHVecs = kIntermediateHidden / kVec;
+            constexpr uint32_t kRowVecs = kYeVecs + 3 * kHVecs;
+            const uint4 zero = make_uint4(0u, 0u, 0u, 0u);
             uint32_t pad_pool_block_offset = 0;
-            uint32_t pad_global_block = 0;
             #pragma unroll
             for (uint32_t expert_idx = 0;
                  expert_idx < kNumExperts; ++expert_idx) {
@@ -3440,56 +3451,27 @@ sm100_fp8_fp4_mega_moe_backward_wave_impl_body(
                         num_tokens - (num_blocks - 1) * BLOCK_M;
                     const uint32_t pool_block =
                         pad_pool_block_offset + num_blocks - 1;
-                    if (pad_global_block % pad_num_slots ==
-                        pad_slot) {
-                        for (uint32_t linear = threadIdx.x;
-                             linear <
-                                 (BLOCK_M - last_valid) *
-                                     (kHidden +
-                                      3 * kIntermediateHidden);
-                             linear += kNumThreads) {
-                            const uint32_t row_delta =
-                                linear /
-                                (kHidden +
-                                 3 * kIntermediateHidden);
-                            const uint32_t col =
-                                linear -
-                                row_delta *
-                                    (kHidden +
-                                     3 *
-                                         kIntermediateHidden);
-                            const uint32_t pool_row =
-                                pool_block * BLOCK_M +
-                                last_valid + row_delta;
-                            if (col < kHidden) {
-                                grad_ye_output[
-                                    static_cast<uint64_t>(
-                                        pool_row) *
-                                        kHidden +
-                                    col] = cd_dtype_t(0.0f);
-                            } else if (
-                                col <
-                                kHidden +
-                                    kIntermediateHidden) {
-                                h_weighted_output[
-                                    static_cast<uint64_t>(
-                                        pool_row) *
-                                        kIntermediateHidden +
-                                    col - kHidden] =
-                                    cd_dtype_t(0.0f);
-                            } else {
-                                grad_gate_up_output[
-                                    static_cast<uint64_t>(
-                                        pool_row) *
-                                        (2 *
-                                         kIntermediateHidden) +
-                                    col - kHidden -
-                                        kIntermediateHidden] =
-                                    cd_dtype_t(0.0f);
-                            }
+                    const uint32_t total =
+                        (BLOCK_M - last_valid) * kRowVecs;
+                    for (uint32_t linear = pad_slot * kNumThreads + threadIdx.x;
+                         linear < total;
+                         linear += pad_num_slots * kNumThreads) {
+                        const uint32_t row_delta = linear / kRowVecs;
+                        const uint32_t vec = linear - row_delta * kRowVecs;
+                        const uint64_t pool_row =
+                            pool_block * BLOCK_M + last_valid + row_delta;
+                        if (vec < kYeVecs) {
+                            reinterpret_cast<uint4*>(
+                                grad_ye_output + pool_row * kHidden)[vec] = zero;
+                        } else if (vec < kYeVecs + kHVecs) {
+                            reinterpret_cast<uint4*>(
+                                h_weighted_output + pool_row * kIntermediateHidden)[vec - kYeVecs] = zero;
+                        } else {
+                            reinterpret_cast<uint4*>(
+                                grad_gate_up_output + pool_row * (2 * kIntermediateHidden))[vec - kYeVecs - kHVecs] =
+                                zero;
                         }
                     }
-                    ++pad_global_block;
                 }
                 pad_pool_block_offset += num_blocks;
             }
