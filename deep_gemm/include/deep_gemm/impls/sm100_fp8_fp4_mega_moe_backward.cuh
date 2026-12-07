@@ -1884,10 +1884,11 @@ sm100_fp8_fp4_mega_moe_backward_wave_impl_body(
     // Comm claim: every phase hands out work through workspace counters, so the kernel finishes with any
     // number of resident CTAs. Only the multi-rank MXFP4 trainer path (serial phases) is supported.
     DG_STATIC_ASSERT(!kCommClaim ||
-        (kNumRanks > 1 && !kBF16Mode && kSplitPhase == 0 && !kConsumeDyBlocks && !kTraceKernel &&
-         kDirectRemoteGradX && kCompileW13Dgrad && !kInputsPrepared && !kDispatchInputsPrepared &&
-         kRouteWeightMode == RouteWeightMode::PreDown),
-        "Comm claim requires the multi-rank MXFP4 PRE_DOWN direct grad-x path");
+        (!kBF16Mode && kSplitPhase == 0 && !kConsumeDyBlocks && !kTraceKernel &&
+         kCompileW13Dgrad && !kInputsPrepared && !kDispatchInputsPrepared &&
+         ((kNumRanks > 1 && kDirectRemoteGradX && kRouteWeightMode == RouteWeightMode::PreDown) ||
+          (kNumRanks == 1 && !kDirectRemoteGradX && kWriteGradXPool))),
+        "Comm claim requires either multi-rank MXFP4 PRE_DOWN direct grad-x or 1-rank MXFP4 grad-x pool path");
     DG_STATIC_ASSERT(kSplitPhase == 0 ||
         (kBF16Mode && ((kNumRanks == 6 && (kNumExperts == 150 || kNumExperts == 22)) ||
                       (kNumRanks == 8 && kNumExperts == 112) ||
@@ -2172,6 +2173,7 @@ sm100_fp8_fp4_mega_moe_backward_wave_impl_body(
     constexpr uint32_t kCcExit = 15, kCcRankTicket = 16, kCcRankFlag = 20;
     constexpr uint32_t kNumCcCounters = 32;
     constexpr uint32_t kCcRouteDone = 24;
+    constexpr uint32_t kCcSkipDequant = 25;
     constexpr uint32_t kCcPullChunk = 4, kCcRouteChunk = 4;
     constexpr uint32_t kCcXPoolNamedBarrierIdx = 14;
     constexpr uint32_t kCcRingStages = 4;
@@ -2239,6 +2241,8 @@ sm100_fp8_fp4_mega_moe_backward_wave_impl_body(
     };
     // One thread per caller. The first caller on this rank runs the barrier.
     const auto cc_rank_barrier_once = [&](const uint32_t idx) {
+        if constexpr (kNumRanks == 1)
+            return;
         // Barrier 2 exists only for FixedTopK; keep every rank in the same order.
         const uint32_t prev = idx == 3 && kCombineOrderMode != CombineOrderMode::FixedTopK ? 1 : idx - 1;
         if (idx > 0) {
@@ -2350,360 +2354,244 @@ sm100_fp8_fp4_mega_moe_backward_wave_impl_body(
     DG_STATIC_ASSERT(kSplitPhase != 4 || kNumTmemCols == 512,
                      "Logical tile256 must retain whole512-column TMEM");
 
+    const bool cc_skip_dequant = kCommClaim && (ptx::ld_acq(cc_counters + kCcSkipDequant) != 0u);
     if constexpr (!kBF16Mode) {
+        if (!cc_skip_dequant) {
         // Dequantize W2 exactly once per launch into an ephemeral
         // [expert, dim, H] BF16 workspace.  Keeping the source orientation
         // makes both packed-FP4 reads and BF16 writes coalesced; dgrad consumes
         // it as an MN-major transposed operand.
         constexpr uint32_t kDequantTileK = 256;
         constexpr uint32_t kDequantTileN = LOAD_BLOCK_N;
-        constexpr uint32_t kDequantPairsPerTile =
-            kDequantTileK * kDequantTileN / 2;
-        constexpr uint32_t kDequantSFsPerK =
-            kDequantTileN / 32;
-        constexpr uint32_t kDequantSFsPerTile =
-            kDequantTileK * kDequantSFsPerK;
-        constexpr uint32_t kDequantWeightBytes =
-            kDequantTileK * (kDequantTileN / 2);
-        constexpr uint32_t kDequantScaleBytes =
-            kDequantSFsPerTile * sizeof(float);
-        constexpr uint32_t kNumDequantKTiles =
-            kHidden / kDequantTileK;
-        constexpr uint32_t kNumDequantNTiles =
-            kIntermediateHidden / kDequantTileN;
-        constexpr uint32_t kNumDequantTiles =
-            kNumExperts * kNumDequantKTiles *
-            kNumDequantNTiles;
-        auto* dequant_weights =
-            reinterpret_cast<int8_t*>(smem_buffer);
-        auto* dequant_scales =
-            reinterpret_cast<float*>(
-                smem_buffer + kDequantWeightBytes);
-        auto* dequant_scale_half2 =
-            reinterpret_cast<uint32_t*>(
-                smem_buffer + kDequantWeightBytes +
-                kDequantScaleBytes);
+        constexpr uint32_t kDequantSFsPerK = kDequantTileN / 32;
+        constexpr uint32_t kDequantSFsPerTile = kDequantTileK * kDequantSFsPerK;
+        constexpr uint32_t kDequantWeightBytes = kDequantTileK * (kDequantTileN / 2);
+        constexpr uint32_t kDequantScaleBytes = kDequantSFsPerTile * sizeof(float);
+        constexpr uint32_t kDequantStageBytes = kDequantWeightBytes + 2 * kDequantScaleBytes;
+        constexpr uint32_t kDequantVecsPerRow = kDequantTileN / 8;
+        constexpr uint32_t kDequantVecsPerTile = kDequantTileK * kDequantVecsPerRow;
+        constexpr uint32_t kNumDequantKTiles = kHidden / kDequantTileK;
+        constexpr uint32_t kNumDequantNTiles = kIntermediateHidden / kDequantTileN;
+        constexpr uint32_t kNumDequantTiles = kNumExperts * kNumDequantKTiles * kNumDequantNTiles;
         comm::cluster_sync_with_relaxed_arrive();
         if (warp_idx == 0 && cute::elect_one_sync()) {
             full_barriers[0]->init(1);
-            if constexpr (kCompileW13Dgrad)
-                full_barriers[1]->init(1);
+            full_barriers[1]->init(1);
             cutlass::arch::fence_barrier_init();
         }
         comm::cluster_sync_with_relaxed_arrive();
-        uint32_t dequant_phase = 0;
 
+        auto issue_w2_tma = [&](uint32_t tile_idx, uint32_t stage) {
+            const uint32_t n_tile_idx = tile_idx % kNumDequantNTiles;
+            const uint32_t k_expert_tile_idx = tile_idx / kNumDequantNTiles;
+            const uint32_t k_tile_idx = k_expert_tile_idx % kNumDequantKTiles;
+            const uint32_t expert_idx = k_expert_tile_idx / kNumDequantKTiles;
+            const uint32_t global_k_base = k_tile_idx * kDequantTileK;
+            const uint32_t global_n_base = n_tile_idx * kDequantTileN;
+            auto* base = smem_buffer + stage * kDequantStageBytes;
+            if (warp_idx == 0 && cute::elect_one_sync()) {
+                tma::copy<kDequantTileN / 2, kDequantTileK, 0, int8_t>(
+                    &tensor_map_w2_weights, full_barriers[stage],
+                    reinterpret_cast<int8_t*>(base), global_n_base / 2,
+                    expert_idx * kHidden + global_k_base);
+                tma::copy<kDequantSFsPerK, kDequantTileK, 0, float>(
+                    &tensor_map_w2_scales, full_barriers[stage],
+                    reinterpret_cast<float*>(base + kDequantWeightBytes), global_n_base / 32,
+                    expert_idx * kHidden + global_k_base);
+                full_barriers[stage]->arrive_and_expect_tx(kDequantWeightBytes + kDequantScaleBytes);
+            }
+        };
+
+        uint32_t w2_phase[2] = {0, 0};
         constexpr uint32_t kNumDq2Units = kCommClaim ? kNumSMs * kCcVirtFactor : 1;
+        const uint32_t w2_stride = kCommClaim ? kNumDq2Units : kNumSMs;
         for (uint32_t dq_unit = kCommClaim ? cc_claim_cta(kCcDq2Claim) : 0;
              dq_unit < kNumDq2Units;
-             dq_unit = kCommClaim ? cc_claim_cta(kCcDq2Claim) : kNumDq2Units)
-        for (uint32_t tile_idx = kCommClaim ? dq_unit : blockIdx.x;
-             tile_idx < kNumDequantTiles;
-             tile_idx += kCommClaim ? kNumDq2Units : kNumSMs) {
-            const uint32_t n_tile_idx =
-                tile_idx % kNumDequantNTiles;
-            const uint32_t k_expert_tile_idx =
-                tile_idx / kNumDequantNTiles;
-            const uint32_t k_tile_idx =
-                k_expert_tile_idx % kNumDequantKTiles;
-            const uint32_t expert_idx =
-                k_expert_tile_idx / kNumDequantKTiles;
-            const uint32_t global_k_base =
-                k_tile_idx * kDequantTileK;
-            const uint32_t global_n_base =
-                n_tile_idx * kDequantTileN;
-
-            if (warp_idx == 0 && cute::elect_one_sync()) {
-                tma::copy<
-                    kDequantTileN / 2, kDequantTileK, 0,
-                    int8_t>(
-                    &tensor_map_w2_weights,
-                    full_barriers[0], dequant_weights,
-                    global_n_base / 2,
-                    expert_idx * kHidden + global_k_base);
-                tma::copy<
-                    kDequantSFsPerK, kDequantTileK, 0,
-                    float>(
-                    &tensor_map_w2_scales,
-                    full_barriers[0], dequant_scales,
-                    global_n_base / 32,
-                    expert_idx * kHidden + global_k_base);
-                full_barriers[0]->arrive_and_expect_tx(
-                    kDequantWeightBytes +
-                    kDequantScaleBytes);
+             dq_unit = kCommClaim ? cc_claim_cta(kCcDq2Claim) : kNumDq2Units) {
+            uint32_t first_tile = kCommClaim ? dq_unit : blockIdx.x;
+            if (first_tile >= kNumDequantTiles) continue;
+            uint32_t stage = 0;
+            issue_w2_tma(first_tile, stage);
+            for (uint32_t tile_idx = first_tile; tile_idx < kNumDequantTiles; tile_idx += w2_stride) {
+                const uint32_t next_tile = tile_idx + w2_stride;
+                if (next_tile < kNumDequantTiles)
+                    issue_w2_tma(next_tile, stage ^ 1);
+                full_barriers[stage]->wait(w2_phase[stage]);
+                w2_phase[stage] ^= 1;
+                __syncthreads();
+                auto* base = smem_buffer + stage * kDequantStageBytes;
+                auto* dequant_weights = reinterpret_cast<int8_t*>(base);
+                auto* dequant_scales = reinterpret_cast<float*>(base + kDequantWeightBytes);
+                auto* dequant_scale_half2 = reinterpret_cast<uint32_t*>(base + kDequantWeightBytes + kDequantScaleBytes);
+                for (uint32_t scale_idx = threadIdx.x; scale_idx < kDequantSFsPerTile; scale_idx += kNumThreads) {
+                    const auto scale_half2 = __float2half2_rn(dequant_scales[scale_idx]);
+                    dequant_scale_half2[scale_idx] = *reinterpret_cast<const uint32_t*>(&scale_half2);
+                }
+                __syncthreads();
+                const uint32_t n_tile_idx = tile_idx % kNumDequantNTiles;
+                const uint32_t k_expert_tile_idx = tile_idx / kNumDequantNTiles;
+                const uint32_t k_tile_idx = k_expert_tile_idx % kNumDequantKTiles;
+                const uint32_t expert_idx = k_expert_tile_idx / kNumDequantKTiles;
+                const uint32_t global_k_base = k_tile_idx * kDequantTileK;
+                const uint32_t global_n_base = n_tile_idx * kDequantTileN;
+                for (uint32_t vec_idx = threadIdx.x; vec_idx < kDequantVecsPerTile; vec_idx += kNumThreads) {
+                    const uint32_t local_k = vec_idx / kDequantVecsPerRow;
+                    const uint32_t local_n_vec = vec_idx - local_k * kDequantVecsPerRow;
+                    const uint32_t global_k = global_k_base + local_k;
+                    const uint32_t packed4 = *reinterpret_cast<const uint32_t*>(
+                        dequant_weights + local_k * (kDequantTileN / 2) + local_n_vec * 4);
+                    const uint32_t scale_half2_bits =
+                        dequant_scale_half2[local_k * kDequantSFsPerK + (local_n_vec >> 2)];
+                    const auto scale_half2 = *reinterpret_cast<const __half2*>(&scale_half2_bits);
+                    uint32_t out_pairs[4];
+                    #pragma unroll
+                    for (uint32_t b = 0; b < 4; ++b) {
+                        uint32_t fp16x2;
+                        asm volatile(
+                            "{\n"
+                            ".reg .b8 fp4;\n"
+                            ".reg .b8 unused1, unused2, unused3;\n"
+                            "mov.b32 {fp4, unused1, unused2, unused3}, %1;\n"
+                            "cvt.rn.f16x2.e2m1x2 %0, fp4;\n"
+                            "}\n"
+                            : "=r"(fp16x2)
+                            : "r"((packed4 >> (8 * b)) & 0xffu));
+                        const auto vp = __hmul2(*reinterpret_cast<__half2*>(&fp16x2), scale_half2);
+                        const auto vbf = __float22bfloat162_rn(__half22float2(vp));
+                        out_pairs[b] = *reinterpret_cast<const uint32_t*>(&vbf);
+                    }
+                    *reinterpret_cast<uint4*>(
+                        w2_dequant_scratch +
+                        (static_cast<uint64_t>(expert_idx) * kHidden + global_k) * kIntermediateHidden +
+                        global_n_base + local_n_vec * 8) =
+                        make_uint4(out_pairs[0], out_pairs[1], out_pairs[2], out_pairs[3]);
+                }
+                __syncthreads();
+                if (threadIdx.x < kDequantTileK / DGRAD_BLOCK_K) {
+                    const uint32_t dgrad_k_block_idx = k_tile_idx * (kDequantTileK / DGRAD_BLOCK_K) + threadIdx.x;
+                    const uint32_t weight_tile_idx =
+                        (expert_idx * (kHidden / DGRAD_BLOCK_K) + dgrad_k_block_idx) * kNumDequantNTiles + n_tile_idx;
+                    asm volatile("st.release.gpu.global.u32 [%0], %1;"
+                                 :: "l"(weight_tile_states + weight_tile_idx), "r"(launch_epoch) : "memory");
+                }
+                stage ^= 1;
             }
-            full_barriers[0]->wait(dequant_phase);
-            __syncthreads();
-
-            for (uint32_t scale_idx = threadIdx.x;
-                 scale_idx < kDequantSFsPerTile;
-                 scale_idx += kNumThreads) {
-                const auto scale_half2 =
-                    __float2half2_rn(
-                        dequant_scales[scale_idx]);
-                dequant_scale_half2[scale_idx] =
-                    *reinterpret_cast<const uint32_t*>(
-                        &scale_half2);
-            }
-            __syncthreads();
-
-            for (uint32_t pair_idx = threadIdx.x;
-                 pair_idx < kDequantPairsPerTile;
-                 pair_idx += kNumThreads) {
-                const uint32_t local_k =
-                    pair_idx / (kDequantTileN / 2);
-                const uint32_t local_n_pair =
-                    pair_idx % (kDequantTileN / 2);
-                const uint32_t global_k =
-                    global_k_base + local_k;
-                const uint32_t global_n_pair =
-                    global_n_base / 2 + local_n_pair;
-                const uint8_t packed =
-                    static_cast<uint8_t>(
-                        dequant_weights[
-                            local_k *
-                                (kDequantTileN / 2) +
-                            local_n_pair]);
-                uint32_t fp16x2;
-                asm volatile(
-                    "{\n"
-                    ".reg .b8 fp4;\n"
-                    ".reg .b8 unused1, unused2, unused3;\n"
-                    "mov.b32 {fp4, unused1, unused2, unused3}, %1;\n"
-                    "cvt.rn.f16x2.e2m1x2 %0, fp4;\n"
-                    "}\n"
-                    : "=r"(fp16x2)
-                    : "r"(static_cast<uint32_t>(packed)));
-                auto value_pair =
-                    *reinterpret_cast<__half2*>(&fp16x2);
-                const uint32_t scale_half2_bits =
-                    dequant_scale_half2[
-                        local_k * kDequantSFsPerK +
-                        (local_n_pair * 2) / 32];
-                const auto scale_half2 =
-                    *reinterpret_cast<const __half2*>(
-                        &scale_half2_bits);
-                value_pair =
-                    __hmul2(value_pair, scale_half2);
-                const auto value_pair_bf16 =
-                    __float22bfloat162_rn(
-                        __half22float2(value_pair));
-                const uint32_t scaled_pair =
-                    *reinterpret_cast<const uint32_t*>(
-                        &value_pair_bf16);
-                *reinterpret_cast<uint32_t*>(
-                    w2_dequant_scratch +
-                    (static_cast<uint64_t>(expert_idx) *
-                         kHidden +
-                     global_k) *
-                        kIntermediateHidden +
-                    global_n_pair * 2) =
-                    scaled_pair;
-            }
-            __syncthreads();
-            if (threadIdx.x <
-                kDequantTileK / DGRAD_BLOCK_K) {
-                const uint32_t dgrad_k_block_idx =
-                    k_tile_idx *
-                        (kDequantTileK /
-                         DGRAD_BLOCK_K) +
-                    threadIdx.x;
-                const uint32_t weight_tile_idx =
-                    (expert_idx *
-                         (kHidden / DGRAD_BLOCK_K) +
-                     dgrad_k_block_idx) *
-                        kNumDgradBlockNs +
-                    n_tile_idx;
-                asm volatile(
-                    "st.release.gpu.global.u32 [%0], %1;"
-                    :: "l"(weight_tile_states +
-                           weight_tile_idx),
-                       "r"(launch_epoch)
-                    : "memory");
-            }
-            __syncthreads();
-            dequant_phase ^= 1;
         }
 
         if constexpr (kCompileW13Dgrad) {
             constexpr uint32_t kW13DequantTileK = 256;
             constexpr uint32_t kW13DequantTileN = LOAD_BLOCK_N;
-            constexpr uint32_t kW13DequantPairsPerTile =
-                kW13DequantTileK * kW13DequantTileN / 2;
-            constexpr uint32_t kW13DequantSFsPerK =
-                kW13DequantTileN / 32;
-            constexpr uint32_t kW13DequantSFsPerTile =
-                kW13DequantTileK * kW13DequantSFsPerK;
-            constexpr uint32_t kW13DequantWeightBytes =
-                kW13DequantTileK * (kW13DequantTileN / 2);
-            constexpr uint32_t kW13DequantScaleBytes =
-                kW13DequantSFsPerTile * sizeof(float);
-            constexpr uint32_t kNumW13DequantKTiles =
-                (2 * kIntermediateHidden) / kW13DequantTileK;
-            constexpr uint32_t kNumW13DequantNTiles =
-                kHidden / kW13DequantTileN;
-            constexpr uint32_t kNumW13DequantTiles =
-                kNumExperts * kNumW13DequantKTiles *
-                kNumW13DequantNTiles;
-            const uint32_t w13_launch_epoch =
-                launch_epoch ^ 0x80000000u;
-            uint32_t w13_dequant_phase = 0;
+            constexpr uint32_t kW13DequantSFsPerK = kW13DequantTileN / 32;
+            constexpr uint32_t kW13DequantSFsPerTile = kW13DequantTileK * kW13DequantSFsPerK;
+            constexpr uint32_t kW13DequantWeightBytes = kW13DequantTileK * (kW13DequantTileN / 2);
+            constexpr uint32_t kW13DequantScaleBytes = kW13DequantSFsPerTile * sizeof(float);
+            constexpr uint32_t kW13StageBytes = kW13DequantWeightBytes + 2 * kW13DequantScaleBytes;
+            constexpr uint32_t kW13VecsPerRow = kW13DequantTileN / 8;
+            constexpr uint32_t kW13VecsPerTile = kW13DequantTileK * kW13VecsPerRow;
+            constexpr uint32_t kNumW13DequantKTiles = (2 * kIntermediateHidden) / kW13DequantTileK;
+            constexpr uint32_t kNumW13DequantNTiles = kHidden / kW13DequantTileN;
+            constexpr uint32_t kNumW13DequantTiles = kNumExperts * kNumW13DequantKTiles * kNumW13DequantNTiles;
+            const uint32_t w13_launch_epoch = launch_epoch ^ 0x80000000u;
+            __syncthreads();
 
+            auto issue_w13_tma = [&](uint32_t tile_idx, uint32_t stage) {
+                const uint32_t n_tile_idx = tile_idx % kNumW13DequantNTiles;
+                const uint32_t k_expert_tile_idx = tile_idx / kNumW13DequantNTiles;
+                const uint32_t k_tile_idx = k_expert_tile_idx % kNumW13DequantKTiles;
+                const uint32_t expert_idx = k_expert_tile_idx / kNumW13DequantKTiles;
+                const uint32_t global_k_base = k_tile_idx * kW13DequantTileK;
+                const uint32_t global_n_base = n_tile_idx * kW13DequantTileN;
+                auto* base = smem_buffer + stage * kW13StageBytes;
+                if (warp_idx == 0 && cute::elect_one_sync()) {
+                    tma::copy<kW13DequantTileN / 2, kW13DequantTileK, 0, int8_t>(
+                        &tensor_map_w13_weights, full_barriers[stage],
+                        reinterpret_cast<int8_t*>(base), global_n_base / 2,
+                        expert_idx * (2 * kIntermediateHidden) + global_k_base);
+                    tma::copy<kW13DequantSFsPerK, kW13DequantTileK, 0, float>(
+                        &tensor_map_w13_scales, full_barriers[stage],
+                        reinterpret_cast<float*>(base + kW13DequantWeightBytes), global_n_base / 32,
+                        expert_idx * (2 * kIntermediateHidden) + global_k_base);
+                    full_barriers[stage]->arrive_and_expect_tx(kW13DequantWeightBytes + kW13DequantScaleBytes);
+                }
+            };
+
+            uint32_t w13_phase[2] = {w2_phase[0], w2_phase[1]};
             constexpr uint32_t kNumDq13Units = kCommClaim ? kNumSMs * kCcVirtFactor : 1;
+            const uint32_t w13_stride = kCommClaim ? kNumDq13Units : kNumSMs;
             for (uint32_t dq_unit = kCommClaim ? cc_claim_cta(kCcDq13Claim) : 0;
                  dq_unit < kNumDq13Units;
-                 dq_unit = kCommClaim ? cc_claim_cta(kCcDq13Claim) : kNumDq13Units)
-            for (uint32_t tile_idx = kCommClaim ? dq_unit : blockIdx.x;
-                 tile_idx < kNumW13DequantTiles;
-                 tile_idx += kCommClaim ? kNumDq13Units : kNumSMs) {
-                const uint32_t n_tile_idx =
-                    tile_idx % kNumW13DequantNTiles;
-                const uint32_t k_expert_tile_idx =
-                    tile_idx / kNumW13DequantNTiles;
-                const uint32_t k_tile_idx =
-                    k_expert_tile_idx % kNumW13DequantKTiles;
-                const uint32_t expert_idx =
-                    k_expert_tile_idx / kNumW13DequantKTiles;
-                const uint32_t global_k_base =
-                    k_tile_idx * kW13DequantTileK;
-                const uint32_t global_n_base =
-                    n_tile_idx * kW13DequantTileN;
-
-                if (warp_idx == 0 && cute::elect_one_sync()) {
-                    tma::copy<
-                        kW13DequantTileN / 2,
-                        kW13DequantTileK, 0, int8_t>(
-                        &tensor_map_w13_weights,
-                        full_barriers[1],
-                        dequant_weights,
-                        global_n_base / 2,
-                        expert_idx *
-                                (2 * kIntermediateHidden) +
-                            global_k_base);
-                    tma::copy<
-                        kW13DequantSFsPerK,
-                        kW13DequantTileK, 0, float>(
-                        &tensor_map_w13_scales,
-                        full_barriers[1],
-                        dequant_scales,
-                        global_n_base / 32,
-                        expert_idx *
-                                (2 * kIntermediateHidden) +
-                            global_k_base);
-                    full_barriers[1]->arrive_and_expect_tx(
-                        kW13DequantWeightBytes +
-                        kW13DequantScaleBytes);
+                 dq_unit = kCommClaim ? cc_claim_cta(kCcDq13Claim) : kNumDq13Units) {
+                uint32_t first_tile = kCommClaim ? dq_unit : blockIdx.x;
+                if (first_tile >= kNumW13DequantTiles) continue;
+                uint32_t stage = 0;
+                issue_w13_tma(first_tile, stage);
+                for (uint32_t tile_idx = first_tile; tile_idx < kNumW13DequantTiles; tile_idx += w13_stride) {
+                    const uint32_t next_tile = tile_idx + w13_stride;
+                    if (next_tile < kNumW13DequantTiles)
+                        issue_w13_tma(next_tile, stage ^ 1);
+                    full_barriers[stage]->wait(w13_phase[stage]);
+                    w13_phase[stage] ^= 1;
+                    __syncthreads();
+                    auto* base = smem_buffer + stage * kW13StageBytes;
+                    auto* dequant_weights = reinterpret_cast<int8_t*>(base);
+                    auto* dequant_scales = reinterpret_cast<float*>(base + kW13DequantWeightBytes);
+                    auto* dequant_scale_half2 = reinterpret_cast<uint32_t*>(base + kW13DequantWeightBytes + kW13DequantScaleBytes);
+                    for (uint32_t scale_idx = threadIdx.x; scale_idx < kW13DequantSFsPerTile; scale_idx += kNumThreads) {
+                        const auto scale_half2 = __float2half2_rn(dequant_scales[scale_idx]);
+                        dequant_scale_half2[scale_idx] = *reinterpret_cast<const uint32_t*>(&scale_half2);
+                    }
+                    __syncthreads();
+                    const uint32_t n_tile_idx = tile_idx % kNumW13DequantNTiles;
+                    const uint32_t k_expert_tile_idx = tile_idx / kNumW13DequantNTiles;
+                    const uint32_t k_tile_idx = k_expert_tile_idx % kNumW13DequantKTiles;
+                    const uint32_t expert_idx = k_expert_tile_idx / kNumW13DequantKTiles;
+                    const uint32_t global_k_base = k_tile_idx * kW13DequantTileK;
+                    const uint32_t global_n_base = n_tile_idx * kW13DequantTileN;
+                    for (uint32_t vec_idx = threadIdx.x; vec_idx < kW13VecsPerTile; vec_idx += kNumThreads) {
+                        const uint32_t local_k = vec_idx / kW13VecsPerRow;
+                        const uint32_t local_n_vec = vec_idx - local_k * kW13VecsPerRow;
+                        const uint32_t global_k = global_k_base + local_k;
+                        const uint32_t packed4 = *reinterpret_cast<const uint32_t*>(
+                            dequant_weights + local_k * (kW13DequantTileN / 2) + local_n_vec * 4);
+                        const uint32_t scale_half2_bits =
+                            dequant_scale_half2[local_k * kW13DequantSFsPerK + (local_n_vec >> 2)];
+                        const auto scale_half2 = *reinterpret_cast<const __half2*>(&scale_half2_bits);
+                        uint32_t out_pairs[4];
+                        #pragma unroll
+                        for (uint32_t b = 0; b < 4; ++b) {
+                            uint32_t fp16x2;
+                            asm volatile(
+                                "{\n"
+                                ".reg .b8 fp4;\n"
+                                ".reg .b8 unused1, unused2, unused3;\n"
+                                "mov.b32 {fp4, unused1, unused2, unused3}, %1;\n"
+                                "cvt.rn.f16x2.e2m1x2 %0, fp4;\n"
+                                "}\n"
+                                : "=r"(fp16x2)
+                                : "r"((packed4 >> (8 * b)) & 0xffu));
+                            const auto vp = __hmul2(*reinterpret_cast<__half2*>(&fp16x2), scale_half2);
+                            const auto vbf = __float22bfloat162_rn(__half22float2(vp));
+                            out_pairs[b] = *reinterpret_cast<const uint32_t*>(&vbf);
+                        }
+                        *reinterpret_cast<uint4*>(
+                            w13_dequant_scratch +
+                            (static_cast<uint64_t>(expert_idx) * (2 * kIntermediateHidden) + global_k) * kHidden +
+                            global_n_base + local_n_vec * 8) =
+                            make_uint4(out_pairs[0], out_pairs[1], out_pairs[2], out_pairs[3]);
+                    }
+                    __syncthreads();
+                    if (threadIdx.x < kW13DequantTileK / DGRAD_BLOCK_K) {
+                        const uint32_t dgrad_k_block_idx = k_tile_idx * (kW13DequantTileK / DGRAD_BLOCK_K) + threadIdx.x;
+                        const uint32_t weight_tile_idx =
+                            (expert_idx * ((2 * kIntermediateHidden) / DGRAD_BLOCK_K) + dgrad_k_block_idx) * kNumW13DequantNTiles +
+                            n_tile_idx;
+                        asm volatile("st.release.gpu.global.u32 [%0], %1;"
+                                     :: "l"(weight_tile_states + kNumW2WeightTileStates + weight_tile_idx), "r"(w13_launch_epoch) : "memory");
+                    }
+                    stage ^= 1;
                 }
-                full_barriers[1]->wait(
-                    w13_dequant_phase);
-                __syncthreads();
-
-                for (uint32_t scale_idx = threadIdx.x;
-                     scale_idx < kW13DequantSFsPerTile;
-                     scale_idx += kNumThreads) {
-                    const auto scale_half2 =
-                        __float2half2_rn(
-                            dequant_scales[scale_idx]);
-                    dequant_scale_half2[scale_idx] =
-                        *reinterpret_cast<
-                            const uint32_t*>(
-                            &scale_half2);
-                }
-                __syncthreads();
-
-                for (uint32_t pair_idx = threadIdx.x;
-                     pair_idx <
-                         kW13DequantPairsPerTile;
-                     pair_idx += kNumThreads) {
-                    const uint32_t local_k =
-                        pair_idx /
-                        (kW13DequantTileN / 2);
-                    const uint32_t local_n_pair =
-                        pair_idx %
-                        (kW13DequantTileN / 2);
-                    const uint32_t global_k =
-                        global_k_base + local_k;
-                    const uint32_t global_n_pair =
-                        global_n_base / 2 +
-                        local_n_pair;
-                    const uint8_t packed =
-                        static_cast<uint8_t>(
-                            dequant_weights[
-                                local_k *
-                                    (kW13DequantTileN / 2) +
-                                local_n_pair]);
-                    uint32_t fp16x2;
-                    asm volatile(
-                        "{\n"
-                        ".reg .b8 fp4;\n"
-                        ".reg .b8 unused1, unused2, unused3;\n"
-                        "mov.b32 {fp4, unused1, unused2, unused3}, %1;\n"
-                        "cvt.rn.f16x2.e2m1x2 %0, fp4;\n"
-                        "}\n"
-                        : "=r"(fp16x2)
-                        : "r"(
-                              static_cast<uint32_t>(
-                                  packed)));
-                    auto value_pair =
-                        *reinterpret_cast<__half2*>(
-                            &fp16x2);
-                    const uint32_t scale_half2_bits =
-                        dequant_scale_half2[
-                            local_k *
-                                kW13DequantSFsPerK +
-                            (local_n_pair * 2) / 32];
-                    value_pair = __hmul2(
-                        value_pair,
-                        *reinterpret_cast<
-                            const __half2*>(
-                            &scale_half2_bits));
-                    const auto value_pair_bf16 =
-                        __float22bfloat162_rn(
-                            __half22float2(
-                                value_pair));
-                    *reinterpret_cast<uint32_t*>(
-                        w13_dequant_scratch +
-                        (static_cast<uint64_t>(
-                             expert_idx) *
-                             (2 *
-                              kIntermediateHidden) +
-                         global_k) *
-                            kHidden +
-                        global_n_pair * 2) =
-                        *reinterpret_cast<
-                            const uint32_t*>(
-                            &value_pair_bf16);
-                }
-                __syncthreads();
-
-                if (threadIdx.x <
-                    kW13DequantTileK /
-                        DGRAD_BLOCK_K) {
-                    const uint32_t
-                        dgrad_k_block_idx =
-                            k_tile_idx *
-                                (kW13DequantTileK /
-                                 DGRAD_BLOCK_K) +
-                            threadIdx.x;
-                    const uint32_t weight_tile_idx =
-                        (expert_idx *
-                             ((2 *
-                               kIntermediateHidden) /
-                              DGRAD_BLOCK_K) +
-                         dgrad_k_block_idx) *
-                            kNumW13DgradBlockNs +
-                        n_tile_idx;
-                    asm volatile(
-                        "st.release.gpu.global.u32 [%0], %1;"
-                        :: "l"(weight_tile_states +
-                               kNumW2WeightTileStates +
-                               weight_tile_idx),
-                           "r"(w13_launch_epoch)
-                        : "memory");
-                }
-                __syncthreads();
-                w13_dequant_phase ^= 1;
             }
+        }
         }
     }
     trace_begin(1);
@@ -3585,11 +3473,13 @@ sm100_fp8_fp4_mega_moe_backward_wave_impl_body(
             if (threadIdx.x == 0) {
                 if constexpr (!kGateUpPrepared)
                     cc_wait_count(kCcRecDone, cc_total_blocks(BLOCK_M, kNumBlockNs));
-                cc_wait_count(kCcPullDone, cc_total_tokens());
-                cc_rank_barrier_once(1);
+                if constexpr (kNumRanks > 1) {
+                    cc_wait_count(kCcPullDone, cc_total_tokens());
+                    cc_rank_barrier_once(1);
+                }
             }
             __syncthreads();
-            if constexpr (kCombineOrderMode == CombineOrderMode::FixedTopK) {
+            if constexpr (kNumRanks > 1 && kDirectRemoteGradX && kCombineOrderMode == CombineOrderMode::FixedTopK) {
                 auto* combine_buffer = const_cast<cd_dtype_t*>(backward_grad_y);
                 const uint64_t num_plane_values =
                     static_cast<uint64_t>(num_topk) *
@@ -3688,16 +3578,19 @@ sm100_fp8_fp4_mega_moe_backward_wave_impl_body(
             }
         }
         if constexpr (!kBF16Mode) {
-            if (warp_idx >= kDispatchWarpStart &&
-                warp_idx <
-                    kDispatchWarpStart +
-                        kNumDispatchWarps) {
-                // Dispatch used 48 registers; transition down to the common
-                // dgrad epilogue budget with dealloc, not reg_alloc
-                // (allocating a lower count is illegal on SM100).
-                cutlass::arch::warpgroup_reg_dealloc<40>();
-            } else if (warp_idx >= kDispatchWarpStart) {
-                cutlass::arch::warpgroup_reg_alloc<40>();
+            // After Phase 1: warps 0..7 hit the else branch (24 regs), dispatch
+            // warps 8..11 (EP>1) have 48 regs (or 24 in EP1), x_pool warps 12..
+            // have 40 regs. Raise producers to 40 and every dgrad epilogue
+            // warpgroup (warp_idx >= 4) to the full register-file share.
+            constexpr uint32_t kNumDgradEpilogueRegisters =
+                (((65536u - kNumNonEpilogueThreads * kNumProducerRegisters) /
+                  kNumDgradEpilogueThreads) / 8u) * 8u;
+            DG_STATIC_ASSERT(kNumDgradEpilogueRegisters >= 64 && kNumDgradEpilogueRegisters <= 208,
+                             "Invalid dgrad epilogue register budget");
+            if (warp_idx < 4) {
+                cutlass::arch::warpgroup_reg_alloc<kNumProducerRegisters>();
+            } else {
+                cutlass::arch::warpgroup_reg_alloc<kNumDgradEpilogueRegisters>();
             }
         }
         const auto for_each_dgrad_block = [&](const auto& func) {
@@ -3831,6 +3724,7 @@ sm100_fp8_fp4_mega_moe_backward_wave_impl_body(
                     // Check every K tile's dequant-ready state once per block, one lane per
                     // tile, instead of one serialized acquire per K step in the TMA loop.
                     if constexpr (kCommClaim || !kBF16Mode) {
+                        if (!cc_skip_dequant) {
                         for (uint32_t k = lane_idx; k < kHidden / DGRAD_BLOCK_K; k += 32) {
                             const uint32_t weight_tile_idx =
                                 (expert_idx * (kHidden / DGRAD_BLOCK_K) + k) * kNumDgradBlockNs + n_block_idx;
@@ -3840,6 +3734,7 @@ sm100_fp8_fp4_mega_moe_backward_wave_impl_body(
                                 printf("DeepGEMM backward W2 tile timeout: rank=%d, tile=%u%c",
                                        backward_sym_buffer.rank_idx, weight_tile_idx, 10);
                             });
+                        }
                         }
                         __syncwarp();
                         asm volatile("fence.proxy.async.global;" ::: "memory");
@@ -4167,10 +4062,39 @@ sm100_fp8_fp4_mega_moe_backward_wave_impl_body(
                         const uint32_t group = epilogue_warp_idx / 4;
                         const uint32_t warp = epilogue_warp_idx % 4;
                         const bool has_activation_clamp = activation_limit > 0.0f;
-                        for (uint32_t s = group; s < effective_m / STORE_BLOCK_M; s += kGroups) {
-                            #pragma unroll
-                            for (uint32_t i = 0; i < STORE_BLOCK_M / 8; ++i) {
-                                const uint32_t addr = accum_stage * UMMA_N + s * STORE_BLOCK_M + i * 8;
+                        // 8-row units, start group rotated per tile: 30 units over 7 groups
+                        // instead of 15 16-row slices (critical group 3 slices = 6 units).
+                        const uint32_t num_units = effective_m / 8;
+                        const uint32_t rot = (current_iter - 1) % kGroups;
+                        for (uint32_t u = (group + kGroups - rot) % kGroups; u < num_units; u += kGroups) {
+                            {
+                                const uint32_t first_row = u * 8 + 2 * (lane_idx % 4);
+                                const uint32_t first_col = n_block_idx * BLOCK_N + warp * 32 +
+                                    2 * (lane_idx / 8) + ((lane_idx & 4) ? 8 : 0);
+                                // Hoist all 10 read-only global loads (2 route weights + 4 gate/up pairs)
+                                // before TMEM load/cast/shuffle to overlap L2/DRAM latency.
+                                float rw_pre[2];
+                                uint32_t gate_pre[2][2];
+                                uint32_t up_pre[2][2];
+                                #pragma unroll
+                                for (uint32_t j = 0; j < 2; ++j) {
+                                    const uint32_t local_m = first_row + j;
+                                    if (local_m < valid_m) {
+                                        const uint32_t pool_row = (pool_block_offset + m_block_idx) * BLOCK_M + local_m;
+                                        const uint64_t act_row = static_cast<uint64_t>(pool_row) * (2*kIntermediateHidden);
+                                        rw_pre[j] = route_weights_fp32 != nullptr
+                                            ? __ldg(route_weights_fp32 + pool_row)
+                                            : static_cast<float>(cutlass::bfloat16_t::bitcast(__ldg(reinterpret_cast<const uint16_t*>(route_weights + pool_row))));
+                                        #pragma unroll
+                                        for (uint32_t k = 0; k < 2; ++k) {
+                                            const uint32_t hidden_col = first_col + k * 16;
+                                            const uint32_t gate_col = (hidden_col / 8) * 16 + (hidden_col & 7);
+                                            gate_pre[k][j] = __ldg(reinterpret_cast<const uint32_t*>(gate_up_output + act_row + gate_col));
+                                            up_pre[k][j] = __ldg(reinterpret_cast<const uint32_t*>(gate_up_output + act_row + gate_col + 8));
+                                        }
+                                    }
+                                }
+                                const uint32_t addr = accum_stage * UMMA_N + u * 8;
                                 uint32_t values[8];
                                 cute::SM100_TMEM_LOAD_16dp256b1x::copy(
                                     addr, values[0], values[1], values[2], values[3]);
@@ -4186,9 +4110,9 @@ sm100_fp8_fp4_mega_moe_backward_wave_impl_body(
                                         ? __byte_perm(peer, value, 0x7632)
                                         : __byte_perm(value, peer, 0x5410);
                                 }
-                                const uint32_t first_row = s * STORE_BLOCK_M + i * 8 + 2 * (lane_idx % 4);
-                                const uint32_t first_col = n_block_idx * BLOCK_N + warp * 32 +
-                                    2 * (lane_idx / 8) + ((lane_idx & 4) ? 8 : 0);
+                                const bool fuse_rg = (kRouteWeightMode == RouteWeightMode::PreDown) &&
+                                    kComputeRouteGrad && (h_act_output == h_weighted_output);
+                                float rg_acc[2] = {0.0f, 0.0f};
                                 #pragma unroll
                                 for (uint32_t k = 0; k < 2; ++k) {
                                     const uint32_t p0 = packed[2*k], p1 = packed[2*k+1];
@@ -4202,16 +4126,12 @@ sm100_fp8_fp4_mega_moe_backward_wave_impl_body(
                                         if (local_m >= valid_m) continue;
                                         const uint32_t pool_row = (pool_block_offset + m_block_idx) * BLOCK_M + local_m;
                                         const uint32_t hidden_col = first_col + k * 16;
-                                        const uint32_t gate_col = (hidden_col / 8) * 16 + (hidden_col & 7);
                                         const uint64_t row_offset = static_cast<uint64_t>(pool_row) * kIntermediateHidden + hidden_col;
                                         const uint64_t act_row = static_cast<uint64_t>(pool_row) * (2*kIntermediateHidden);
                                         const uint32_t dh_pair = j ? q1 : q0;
-                                        const uint32_t gate_pair = *reinterpret_cast<const uint32_t*>(gate_up_output + act_row + gate_col);
-                                        const uint32_t up_pair = *reinterpret_cast<const uint32_t*>(gate_up_output + act_row + gate_col + 8);
-                                        const float route_weight =
-                                            route_weights_fp32 != nullptr
-                                            ? route_weights_fp32[pool_row]
-                                            : static_cast<float>(route_weights[pool_row]);
+                                        const uint32_t gate_pair = gate_pre[k][j];
+                                        const uint32_t up_pair = up_pre[k][j];
+                                        const float route_weight = rw_pre[j];
                                         uint32_t h_pair = 0, hw_pair = 0, dg_pair = 0, du_pair = 0;
                                         #pragma unroll
                                         for (uint32_t half = 0; half < 2; ++half) {
@@ -4246,7 +4166,7 @@ sm100_fp8_fp4_mega_moe_backward_wave_impl_body(
                                             }
                                             const float neg_exp = __expf(-z);
                                             const float denom = __fadd_rn(1.0f, neg_exp);
-                                            const float sig = 1.0f / denom;
+                                            const float sig = __fdividef(1.0f, denom);
                                             const float activated_gate = __fmul_rn(gate, sig);
                                             const cd_dtype_t h_act_bf16 = cd_dtype_t(__fmul_rn(activated_gate, up));
                                             const float one_minus_sig = __fsub_rn(1.0f, sig);
@@ -4261,17 +4181,41 @@ sm100_fp8_fp4_mega_moe_backward_wave_impl_body(
                                                 kRouteWeightMode == RouteWeightMode::PostDown
                                                 ? h_act_bf16
                                                 : cd_dtype_t(__fmul_rn(static_cast<float>(h_act_bf16), route_weight));
+                                            if (fuse_rg) {
+                                                rg_acc[j] = __fmaf_rn(static_cast<float>(grad_h_w2), static_cast<float>(h_act_bf16), rg_acc[j]);
+                                            }
                                             h_pair |= static_cast<uint32_t>(*reinterpret_cast<const uint16_t*>(&h_act_bf16)) << (16*half);
                                             hw_pair |= static_cast<uint32_t>(*reinterpret_cast<const uint16_t*>(&h_weighted_bf16)) << (16*half);
                                             dg_pair |= static_cast<uint32_t>(*reinterpret_cast<const uint16_t*>(&grad_gate_bf16)) << (16*half);
                                             du_pair |= static_cast<uint32_t>(*reinterpret_cast<const uint16_t*>(&grad_up_bf16)) << (16*half);
                                         }
                                         // Parent store order: grad_h, h_act, h_weighted, grad_gate, grad_up.
-                                        *reinterpret_cast<uint32_t*>(grad_h_output + row_offset) = dh_pair;
-                                        *reinterpret_cast<uint32_t*>(h_act_output + row_offset) = h_pair;
+                                        // When h_act_output == h_weighted_output (fused wgrad), neither grad_h nor h_act is read after Kernel A
+                                        // (PreDown fuses route_grad partials; PostDown reads grad_y * down_unweighted instead).
+                                        if (h_act_output != h_weighted_output) {
+                                            *reinterpret_cast<uint32_t*>(grad_h_output + row_offset) = dh_pair;
+                                            *reinterpret_cast<uint32_t*>(h_act_output + row_offset) = h_pair;
+                                        }
                                         *reinterpret_cast<uint32_t*>(h_weighted_output + row_offset) = hw_pair;
                                         *reinterpret_cast<uint32_t*>(grad_gate_up_output + act_row + hidden_col) = dg_pair;
                                         *reinterpret_cast<uint32_t*>(grad_gate_up_output + act_row + kIntermediateHidden + hidden_col) = du_pair;
+                                    }
+                                }
+                                if (fuse_rg) {
+                                    // Reduce the 8 lanes (stride 4) owning the same row within this warp.
+                                    #pragma unroll
+                                    for (uint32_t j = 0; j < 2; ++j) {
+                                        float v = rg_acc[j];
+                                        v = __fadd_rn(v, __shfl_xor_sync(0xffffffffu, v, 16));
+                                        v = __fadd_rn(v, __shfl_xor_sync(0xffffffffu, v, 8));
+                                        v = __fadd_rn(v, __shfl_xor_sync(0xffffffffu, v, 4));
+                                        const uint32_t local_m = first_row + j;
+                                        if (lane_idx < 4 && local_m < valid_m) {
+                                            const uint32_t pool_row = (pool_block_offset + m_block_idx) * BLOCK_M + local_m;
+                                            reinterpret_cast<float*>(grad_h_output)[
+                                                static_cast<uint64_t>(pool_row) * (kNumDgradBlockNs * 4) +
+                                                n_block_idx * 4 + warp] = v;
+                                        }
                                     }
                                 }
                             }
@@ -5374,13 +5318,18 @@ sm100_fp8_fp4_mega_moe_backward_wave_impl_body(
                     }
                 }
                 uint32_t route_pool_block_offset = 0;
+                uint32_t route_expert_base = 0;
                 #pragma unroll
                 for (uint32_t expert_idx = 0;
                      expert_idx < kNumExperts; ++expert_idx) {
                     const uint32_t num_tokens =
                         static_cast<uint32_t>(
                             __ldg(expert_counts + expert_idx));
-                    for (uint32_t token_idx = kCommClaim ? cc_route_row - cc_route_base : global_route_group;
+                    const uint32_t route_start_idx = kCommClaim
+                        ? (cc_route_row - cc_route_base)
+                        : ((global_route_group + num_route_groups - (route_expert_base % num_route_groups)) %
+                           num_route_groups);
+                    for (uint32_t token_idx = route_start_idx;
                          route_group_idx < num_route_groups_per_cta &&
                              token_idx < num_tokens;
                          token_idx = kCommClaim ? cc_route_claim() - cc_route_base
@@ -5576,6 +5525,13 @@ sm100_fp8_fp4_mega_moe_backward_wave_impl_body(
                                                     down));
                                     }
                                 }
+                            } else if (!kBF16Mode && h_act_output == h_weighted_output) {
+                                constexpr uint32_t kRoutePartials = kNumDgradBlockNs * 4;
+                                const auto* rp = reinterpret_cast<const float*>(grad_h_output) +
+                                    static_cast<uint64_t>(pool_row) * kRoutePartials;
+                                for (uint32_t s = route_group_lane_idx; s < kRoutePartials; s += route_group_threads) {
+                                    lane_sums[0] = __fadd_rn(lane_sums[0], rp[s]);
+                                }
                             } else {
                                 for (uint32_t col_base =
                                          route_group_lane_idx *
@@ -5585,33 +5541,17 @@ sm100_fp8_fp4_mega_moe_backward_wave_impl_body(
                                      col_base +=
                                          route_group_threads *
                                          4) {
+                                    const uint64_t base_off =
+                                        static_cast<uint64_t>(pool_row) * kIntermediateHidden + col_base;
+                                    const uint2 gh_v = *reinterpret_cast<const uint2*>(grad_h_output + base_off);
+                                    const uint2 ha_v = *reinterpret_cast<const uint2*>(h_act_output + base_off);
+                                    const auto* gh4 = reinterpret_cast<const cd_dtype_t*>(&gh_v);
+                                    const auto* ha4 = reinterpret_cast<const cd_dtype_t*>(&ha_v);
                                     #pragma unroll
-                                    for (uint32_t i = 0; i < 4;
-                                         ++i) {
-                                        const uint32_t col =
-                                            col_base + i;
-                                        const float grad_h =
-                                            static_cast<float>(
-                                                grad_h_output[
-                                                    static_cast<
-                                                        uint64_t>(
-                                                        pool_row) *
-                                                        kIntermediateHidden +
-                                                    col]);
-                                        const float h_act =
-                                            static_cast<float>(
-                                                h_act_output[
-                                                    static_cast<
-                                                        uint64_t>(
-                                                        pool_row) *
-                                                        kIntermediateHidden +
-                                                    col]);
-                                        lane_sums[i] =
-                                            __fadd_rn(
-                                                lane_sums[i],
-                                                __fmul_rn(
-                                                    grad_h,
-                                                    h_act));
+                                    for (uint32_t i = 0; i < 4; ++i) {
+                                        lane_sums[i] = __fadd_rn(
+                                            lane_sums[i],
+                                            __fmul_rn(static_cast<float>(gh4[i]), static_cast<float>(ha4[i])));
                                     }
                                 }
                             }
@@ -5688,6 +5628,7 @@ sm100_fp8_fp4_mega_moe_backward_wave_impl_body(
                             __syncwarp();
                         }
                     }
+                    route_expert_base += num_tokens;
                     route_pool_block_offset +=
                         math::ceil_div(num_tokens, BLOCK_M);
                     cc_route_base += num_tokens;
@@ -5948,6 +5889,7 @@ sm100_fp8_fp4_mega_moe_backward_wave_impl_body(
                         const uint32_t&) {
                         // One acquire per K tile, spread over the lanes, before the TMA loop.
                         if constexpr (kCommClaim || !kBF16Mode) {
+                            if (!cc_skip_dequant) {
                             constexpr uint32_t kNumW13K = (2 * kIntermediateHidden) / DGRAD_BLOCK_K;
                             for (uint32_t k = lane_idx; k < kNumW13K; k += 32) {
                                 const uint32_t weight_tile_idx =
@@ -5959,6 +5901,7 @@ sm100_fp8_fp4_mega_moe_backward_wave_impl_body(
                                     printf("DeepGEMM backward W13 tile timeout: rank=%d, tile=%u%c",
                                            backward_sym_buffer.rank_idx, weight_tile_idx, 10);
                                 });
+                            }
                             }
                             __syncwarp();
                             asm volatile("fence.proxy.async.global;" ::: "memory");
@@ -6864,10 +6807,9 @@ sm100_fp8_fp4_mega_moe_backward_wave_impl_body(
                                 ->arrive(0u);
                     });
                 if constexpr (kCommClaim) {
-                    // Direct grad-x stores go to peer ranks.
                     __syncwarp();
                     if (lane_idx == 0 && cc_ring_tiles > 0) {
-                        __threadfence_system();
+                        if constexpr (kNumRanks > 1) __threadfence_system(); else __threadfence();
                         ptx::red_add_rel(cc_counters + kCcW13Done, cc_ring_tiles);
                     }
                 }
@@ -6881,8 +6823,12 @@ sm100_fp8_fp4_mega_moe_backward_wave_impl_body(
                                           cc_total_blocks(UMMA_N, kNumW13DgradBlockNs));
                 if constexpr (kComputeRouteGrad)
                     cc_wait_count(kCcRouteDone, cc_total_tokens());
-                __threadfence_system();
-                cc_rank_barrier_once(3);
+                if constexpr (kNumRanks > 1) {
+                    __threadfence_system();
+                    cc_rank_barrier_once(3);
+                } else {
+                    __threadfence();
+                }
             }
             __syncthreads();
         } else if constexpr (kNumRanks > 1 && kSplitPhase != 1) {

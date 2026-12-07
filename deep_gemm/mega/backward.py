@@ -888,6 +888,10 @@ def bf16_mega_moe_backward_dgrad(
     )
 
 
+# Explicit capability marker for cc_counters[25] (kCcSkipDequant) weight-dequant reuse.
+SUPPORTS_CC_SKIP_DEQUANT = True
+
+
 def fp8_fp4_mega_moe_backward_dgrad_swiglu(
     gate_up_output: torch.Tensor,
     grad_h_output: torch.Tensor,
@@ -975,10 +979,15 @@ def fp8_fp4_mega_moe_backward_dgrad_swiglu(
         raise ValueError("direct remote grad-x requires W13 dgrad")
     if direct_remote_grad_x and sym_buffer is None:
         raise ValueError("direct remote grad-x requires a symmetric buffer")
-    if comm_claim and (
-        sym_buffer is None or sym_buffer.group.size() < 2 or not direct_remote_grad_x
-    ):
-        raise ValueError("comm_claim requires a multi-rank symmetric buffer and direct remote grad-x")
+    if comm_claim:
+        multi = sym_buffer is not None and sym_buffer.group.size() >= 2 and direct_remote_grad_x
+        single = (
+            (sym_buffer is None or sym_buffer.group.size() == 1)
+            and not direct_remote_grad_x
+            and write_grad_x_pool
+        )
+        if not (multi or single):
+            raise ValueError("comm_claim requires multi-rank direct_remote_grad_x or 1-rank write_grad_x_pool")
     if sym_buffer is not None:
         if grad_y is None or topk_weights is None or token_src_metadata is None:
             raise ValueError("in-kernel EP dispatch requires grad_y, topk_weights, " "and token_src_metadata")

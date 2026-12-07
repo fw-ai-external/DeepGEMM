@@ -421,6 +421,10 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
             (num_experts_per_rank, intermediate_hidden * 2, hidden), dtype=torch.bfloat16, device='cuda')
         l2_weights = torch.randn(
             (num_experts_per_rank, hidden, intermediate_hidden), dtype=torch.bfloat16, device='cuda')
+        if os.environ.get('DG_TEST_SCALED_WEIGHTS', '0') == '1':
+            # Trained-scale weights (1/sqrt(K)): keeps gate/up in a realistic range.
+            l1_weights = (l1_weights.float() / hidden ** 0.5).to(torch.bfloat16)
+            l2_weights = (l2_weights.float() / intermediate_hidden ** 0.5).to(torch.bfloat16)
         # Keep BF16 originals for the self-contained numerical reference
         l1_weights_bf16, l2_weights_bf16 = l1_weights, l2_weights
         scores = torch.randn((num_tokens, num_experts), dtype=torch.float, device='cuda')
@@ -2629,10 +2633,11 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
                 for name in names:
                     assert torch.equal(outputs[name], ref_outputs[name]), (
                         f'comm_claim changed {name} (hold={hold}, rep={rep})')
-                assert torch.equal(buffer.backward_grad_y, ref_planes), (
-                    f'comm_claim changed grad-x planes (hold={hold}, rep={rep})')
-                assert torch.equal(buffer.backward_grad_route, ref_route), (
-                    f'comm_claim changed route planes (hold={hold}, rep={rep})')
+                if num_ranks > 1:
+                    assert torch.equal(buffer.backward_grad_y, ref_planes), (
+                        f'comm_claim changed grad-x planes (hold={hold}, rep={rep})')
+                    assert torch.equal(buffer.backward_grad_route, ref_route), (
+                        f'comm_claim changed route planes (hold={hold}, rep={rep})')
                 assert int(outputs['grid'][-32:].abs().sum()) == 0, (
                     'comm_claim left claim counters dirty')
             print(f'rank{rank_idx} comm_claim hold={hold} '
@@ -2921,7 +2926,7 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
                 explicit_outputs['h_act'][active_rows])
             assert_direct_route_plane(expected_grad_route)
             combine_outputs = explicit_outputs
-            if args.test_comm_claim and num_ranks > 1:
+            if args.test_comm_claim:
                 check_comm_claim_backward(
                     initial_grad_ye, explicit_outputs,
                     allocate_outputs, run_backward)
