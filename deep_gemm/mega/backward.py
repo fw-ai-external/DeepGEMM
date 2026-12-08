@@ -890,6 +890,7 @@ def bf16_mega_moe_backward_dgrad(
 
 # Explicit capability marker for cc_counters[25] (kCcSkipDequant) weight-dequant reuse.
 SUPPORTS_CC_SKIP_DEQUANT = True
+SUPPORTS_WGRAD_ACCUMULATE = True
 
 
 def fp8_fp4_mega_moe_backward_dgrad_swiglu(
@@ -1478,6 +1479,7 @@ def bf16_mega_moe_backward_w2(
     padded_expert_counts: torch.Tensor,
     pool_block_m: int,
     route_weight_mode: RouteWeightMode = RouteWeightMode.PRE_DOWN,
+    accumulate: bool = False,
 ) -> None:
     """Run standalone single-CTA BF16 W2 wgrad for local experts."""
     route_weight_mode = RouteWeightMode(route_weight_mode)
@@ -1488,6 +1490,7 @@ def bf16_mega_moe_backward_w2(
         padded_expert_counts,
         pool_block_m,
         route_weight_mode.value,
+        accumulate,
     )
 
 
@@ -1497,6 +1500,7 @@ def bf16_mega_moe_backward_w13(
     x_pool: torch.Tensor,
     padded_expert_counts: torch.Tensor,
     pool_block_m: int,
+    accumulate: bool = False,
 ) -> None:
     """Run standalone single-CTA BF16 combined W1/W3 wgrad."""
     _C.bf16_mega_moe_backward_w13(
@@ -1505,6 +1509,7 @@ def bf16_mega_moe_backward_w13(
         x_pool,
         padded_expert_counts,
         pool_block_m,
+        accumulate,
     )
 
 

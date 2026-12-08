@@ -31,7 +31,8 @@ static void sm100_bf16_mega_moe_wgrad_1sm(
     const int pool_block_m,
     const MegaMoEBackwardCombineArgs& combine = {},
     const bool allow_row_strided_inputs = false,
-    const std::string& kernel_name = "sm100_bf16_mega_moe_wgrad_1sm") {
+    const std::string& kernel_name = "sm100_bf16_mega_moe_wgrad_1sm",
+    const bool accumulate = false) {
     const auto [num_groups, m, n] = get_shape<3>(d);
     const auto [pool_rows_a, m_] = get_shape<2>(a);
     const auto [pool_rows_b, n_] = get_shape<2>(b);
@@ -126,7 +127,7 @@ static void sm100_bf16_mega_moe_wgrad_1sm(
         .cd_dtype = d.scalar_type(),
         .major_a = cute::UMMA::Major::MN,
         .major_b = cute::UMMA::Major::MN,
-        .with_accumulation = false,
+        .with_accumulation = accumulate,
         .num_sms = num_sms,
         .tc_util = 100,
         .compiled_dims = "mn",
