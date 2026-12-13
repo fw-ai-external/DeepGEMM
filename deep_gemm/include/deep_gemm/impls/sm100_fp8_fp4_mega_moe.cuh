@@ -755,8 +755,17 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
         // NOTES: it is overlapped with combine reduction epilogue
         ptx::sync_unaligned(kNumDispatchThreads + kNumEpilogueThreads, kDispatchWithEpilogueBarrierIdx);
 
-        if constexpr (not kClaim) {
         DG_STATIC_ASSERT(kNumSMs > 1, "Invalid SM count");
+        if constexpr (kLocalClaim) {
+            // Local mode: LocalPlan resets counters and signals before the next launch.
+            // Only receive stats remain; no CTA clears workspace counters here.
+            for (uint32_t i = sm_idx; i < kNumExpertsPerRank; i += kNumSMs) {
+                const auto num_recv_tokens = static_cast<uint32_t>(
+                    *workspace.get_expert_recv_count_sum_ptr(i));
+                if (thread_idx == 0 and cumulative_local_expert_recv_stats != nullptr)
+                    ptx::red_add(cumulative_local_expert_recv_stats + i, static_cast<int>(num_recv_tokens));
+            }
+        } else if constexpr (not kCommClaim) {
         if (sm_idx == 0) {
             // SM 0: clear expert send count and schedule task counters
             #pragma unroll
@@ -821,7 +830,7 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
             /* Before the NVLink barrier, there is a grid sync */ true,
             /* At the end of kernel does not need to sync */ false
         );
-        }  // not kLocalClaim
+        }  // not kClaim
     } else if (warp_idx == kNumDispatchWarps) {
         // Adjust registers
         cutlass::arch::warpgroup_reg_dealloc<kNumNonEpilogueRegisters>();

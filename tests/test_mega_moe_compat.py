@@ -123,3 +123,16 @@ def test_bf16_side_forward_rejects_ordinary_buffer():
     buffer.side_lora_source = None
     with pytest.raises(ValueError, match="side_lora=True"):
         deep_gemm.bf16_mega_moe_side_lora(torch.empty(2, 4), None, None, buffer)
+def test_claim_kwargs_forwarded_only_when_enabled(monkeypatch):
+    fp8_calls, bf16_calls = [], []
+    monkeypatch.setattr(deep_gemm._C, "fp8_fp4_mega_moe", lambda *args, **kwargs: fp8_calls.append(kwargs))
+    monkeypatch.setattr(deep_gemm._C, "bf16_mega_moe", lambda *args, **kwargs: bf16_calls.append(kwargs))
+
+    deep_gemm.fp8_fp4_mega_moe(torch.empty(2, 4), object(), object(), _buffer(1))
+    deep_gemm.fp8_fp4_mega_moe(torch.empty(2, 4), object(), object(), _buffer(1), local_claim=True)
+    deep_gemm.fp8_fp4_mega_moe(torch.empty(2, 4), object(), object(), _buffer(2), comm_claim=True)
+    assert fp8_calls == [{}, {"local_claim": True}, {"comm_claim": True}]
+
+    deep_gemm.bf16_mega_moe(torch.empty(2, 4), object(), object(), _buffer(1))
+    deep_gemm.bf16_mega_moe(torch.empty(2, 4), object(), object(), _buffer(1), local_claim=True)
+    assert bf16_calls == [{}, {"local_claim": True}]

@@ -398,6 +398,11 @@ def fp8_fp4_mega_moe(
     situ_kwargs = {}
     if situ_beta is not None or situ_linear_beta is not None:
         situ_kwargs = dict(situ_beta_opt=situ_beta, situ_linear_beta_opt=situ_linear_beta)
+    claim_kwargs = {}
+    if local_claim:
+        claim_kwargs["local_claim"] = True
+    if comm_claim:
+        claim_kwargs["comm_claim"] = True
     _C.fp8_fp4_mega_moe(
         y,
         l1_weights,
@@ -421,8 +426,7 @@ def fp8_fp4_mega_moe(
         num_config_tokens,
         shared_l1_weights, shared_l2_weights,
         **situ_kwargs,
-        local_claim=local_claim,
-        comm_claim=comm_claim,
+        **claim_kwargs,
     )
 
 
@@ -643,7 +647,7 @@ def bf16_mega_moe(y: torch.Tensor,
         **situ_kwargs,
         **weight_kwargs,
         **_scoped_num_sms_kwargs(sym_buffer),
-        local_claim=local_claim,
+        **({"local_claim": True} if local_claim else {}),
     )
 
 def bf16_mega_moe_side_lora(y: torch.Tensor,
