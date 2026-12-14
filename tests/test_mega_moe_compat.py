@@ -136,3 +136,17 @@ def test_claim_kwargs_forwarded_only_when_enabled(monkeypatch):
     deep_gemm.bf16_mega_moe(torch.empty(2, 4), object(), object(), _buffer(1))
     deep_gemm.bf16_mega_moe(torch.empty(2, 4), object(), object(), _buffer(1), local_claim=True)
     assert bf16_calls == [{}, {"local_claim": True}]
+def test_wgrad_opt_in_kwargs_forwarded_only_when_enabled(monkeypatch):
+    w2_calls, w13_calls = [], []
+    monkeypatch.setattr(deep_gemm._C, "bf16_mega_moe_backward_w2", lambda *args, **kwargs: w2_calls.append(kwargs))
+    monkeypatch.setattr(deep_gemm._C, "bf16_mega_moe_backward_w13", lambda *args, **kwargs: w13_calls.append(kwargs))
+
+    t = torch.empty(1)
+    deep_gemm.bf16_mega_moe_backward_w2(t, t, t, t, 64)
+    deep_gemm.bf16_mega_moe_backward_w2(t, t, t, t, 64, accumulate=True)
+    deep_gemm.bf16_mega_moe_backward_w2(t, t, t, t, 64, use_2cta=True)
+    assert w2_calls == [{}, {"accumulate": True}, {"use_2cta": True}]
+
+    deep_gemm.bf16_mega_moe_backward_w13(t, t, t, t, 64)
+    deep_gemm.bf16_mega_moe_backward_w13(t, t, t, t, 64, accumulate=True, use_2cta=True)
+    assert w13_calls == [{}, {"accumulate": True, "use_2cta": True}]

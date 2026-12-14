@@ -891,6 +891,7 @@ def bf16_mega_moe_backward_dgrad(
 # Explicit capability marker for cc_counters[25] (kCcSkipDequant) weight-dequant reuse.
 SUPPORTS_CC_SKIP_DEQUANT = True
 SUPPORTS_WGRAD_ACCUMULATE = True
+SUPPORTS_WGRAD_2CTA = True
 
 
 def fp8_fp4_mega_moe_backward_dgrad_swiglu(
@@ -1059,9 +1060,9 @@ def fp8_fp4_mega_moe_backward_dgrad_swiglu(
         grad_y_unweighted_output,
         down_unweighted_output,
         grad_route_output,
-        comm_claim,
-        kernel_trace,
-        gate_up_prepared,
+        **({"comm_claim": True} if comm_claim else {}),
+        **({"kernel_trace": kernel_trace} if kernel_trace is not None else {}),
+        **({"gate_up_prepared": True} if gate_up_prepared else {}),
     )
 
 
@@ -1480,9 +1481,15 @@ def bf16_mega_moe_backward_w2(
     pool_block_m: int,
     route_weight_mode: RouteWeightMode = RouteWeightMode.PRE_DOWN,
     accumulate: bool = False,
+    use_2cta: bool = False,
 ) -> None:
-    """Run standalone single-CTA BF16 W2 wgrad for local experts."""
+    """Run standalone BF16 W2 wgrad for local experts (1-CTA default; opt-in 2-CTA cluster)."""
     route_weight_mode = RouteWeightMode(route_weight_mode)
+    extra_kwargs = {}
+    if accumulate:
+        extra_kwargs["accumulate"] = True
+    if use_2cta:
+        extra_kwargs["use_2cta"] = True
     _C.bf16_mega_moe_backward_w2(
         grad_w2_output,
         grad_ye,
@@ -1490,7 +1497,7 @@ def bf16_mega_moe_backward_w2(
         padded_expert_counts,
         pool_block_m,
         route_weight_mode.value,
-        accumulate,
+        **extra_kwargs,
     )
 
 
@@ -1501,15 +1508,21 @@ def bf16_mega_moe_backward_w13(
     padded_expert_counts: torch.Tensor,
     pool_block_m: int,
     accumulate: bool = False,
+    use_2cta: bool = False,
 ) -> None:
-    """Run standalone single-CTA BF16 combined W1/W3 wgrad."""
+    """Run standalone BF16 combined W1/W3 wgrad (1-CTA default; opt-in 2-CTA cluster)."""
+    extra_kwargs = {}
+    if accumulate:
+        extra_kwargs["accumulate"] = True
+    if use_2cta:
+        extra_kwargs["use_2cta"] = True
     _C.bf16_mega_moe_backward_w13(
         grad_w13_output,
         grad_gate_up,
         x_pool,
         padded_expert_counts,
         pool_block_m,
-        accumulate,
+        **extra_kwargs,
     )
 
 

@@ -1921,7 +1921,7 @@ sm100_fp8_fp4_mega_moe_backward_wave_impl_body(
                      "Prepared gate/up only skips the MXFP4 L1 replay");
     // MXFP4 W2 SwiGLU epilogue: each warpgroup owns disjoint row slices of the
     // accumulator, so no smem staging or epilogue-wide named barrier.
-    constexpr bool kRegW2Fp4 = !kBF16Mode && !kRegisterW2Epilogue;
+    constexpr bool kRegW2Fp4 = !kBF16Mode && !kRegisterW2Epilogue && (kActivationType == ActivationType::SwiGLU || kActivationType == ActivationType::GeGLU);
     // Private phase4 changes only the W13 logical M tile. Physical expert
     // prefixes, token metadata, W2/dY and remote publication retain BLOCK_M
     // (240, or the EP8 trainer's 192); only W13 logical tasks use256.
@@ -4192,7 +4192,7 @@ sm100_fp8_fp4_mega_moe_backward_wave_impl_body(
                                         // Parent store order: grad_h, h_act, h_weighted, grad_gate, grad_up.
                                         // When h_act_output == h_weighted_output (fused wgrad), neither grad_h nor h_act is read after Kernel A
                                         // (PreDown fuses route_grad partials; PostDown reads grad_y * down_unweighted instead).
-                                        if (h_act_output != h_weighted_output) {
+                                        if (!kCommClaim || h_act_output != h_weighted_output) {
                                             *reinterpret_cast<uint32_t*>(grad_h_output + row_offset) = dh_pair;
                                             *reinterpret_cast<uint32_t*>(h_act_output + row_offset) = h_pair;
                                         }

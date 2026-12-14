@@ -32,7 +32,8 @@ static void sm100_bf16_mega_moe_wgrad_1sm(
     const MegaMoEBackwardCombineArgs& combine = {},
     const bool allow_row_strided_inputs = false,
     const std::string& kernel_name = "sm100_bf16_mega_moe_wgrad_1sm",
-    const bool accumulate = false) {
+    const bool accumulate = false,
+    const bool use_2cta = false) {
     const auto [num_groups, m, n] = get_shape<3>(d);
     const auto [pool_rows_a, m_] = get_shape<2>(a);
     const auto [pool_rows_b, n_] = get_shape<2>(b);
@@ -92,17 +93,21 @@ static void sm100_bf16_mega_moe_wgrad_1sm(
     // A CTA pair shares each 256-column B tile (one 2-SM UMMA, B multicast):
     // half the B loads per CTA and room for more stages. Same per-element
     // accumulation order, so the result is bitwise identical to one CTA.
+    const bool eligible_2cta =
+        not combine.enabled and kBlockN == 256 and num_sms % 2 == 0 and (m / kBlockM) % 2 == 0 and m % kBlockM == 0;
     const int kClusterM = deep_jit::get_env<int>(
         "DG_BF16_MEGA_MOE_WGRAD_CLUSTER_M",
-        kBlockN == 256 and num_sms % 2 == 0 and (m / kBlockM) % 2 == 0 and m % kBlockM == 0 ? 2 : 1);
+        (use_2cta and eligible_2cta) ? 2 : 1);
     DG_HOST_ASSERT(kClusterM == 1 or kClusterM == 2);
+    DG_HOST_ASSERT(kClusterM == 1 or not combine.enabled);
     DG_HOST_ASSERT(num_sms % kClusterM == 0 and (kClusterM == 1 or (m % kBlockM == 0 and (m / kBlockM) % 2 == 0)));
     const int kStageBytes =
         (kBlockM + kBlockN / kClusterM) * kBlockK * static_cast<int>(sizeof(cutlass::bfloat16_t));
     const int kStoreBytes = 2 * kBlockM * kStoreBlockN * output_element_size + 1024;
+    const int default_stages =
+        kClusterM == 2 ? std::min(6, (SM100ArchSpec::smem_capacity - kStoreBytes) / kStageBytes) : 4;
     const int kNumStages = deep_jit::get_env<int>(
-        "DG_BF16_MEGA_MOE_WGRAD_NUM_STAGES",
-        std::min(6, (SM100ArchSpec::smem_capacity - kStoreBytes) / kStageBytes));
+        "DG_BF16_MEGA_MOE_WGRAD_NUM_STAGES", default_stages);
     const int kSmemSize =
         2 * kBlockM * kStoreBlockN * output_element_size +
         kNumStages * (kBlockM + kBlockN / kClusterM) * kBlockK *

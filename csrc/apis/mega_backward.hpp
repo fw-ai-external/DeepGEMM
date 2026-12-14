@@ -344,14 +344,15 @@ static void bf16_mega_moe_backward_w2(
     const torch::Tensor& padded_expert_counts,
     const int& pool_block_m,
     const std::string& route_weight_mode,
-    const bool& accumulate = false) {
+    const bool& accumulate = false,
+    const bool& use_2cta = false) {
     DG_HOST_ASSERT(
         route_weight_mode == "pre_down" ||
         route_weight_mode == "post_down");
     deep_gemm::sm100_bf16_mega_moe_wgrad_1sm(
         grad_ye, h_weighted, grad_w2_output,
         padded_expert_counts, pool_block_m,
-        {}, false, "sm100_bf16_mega_moe_wgrad_1sm", accumulate);
+        {}, false, "sm100_bf16_mega_moe_wgrad_1sm", accumulate, use_2cta);
 }
 
 static void bf16_mega_moe_backward_w13(
@@ -360,11 +361,12 @@ static void bf16_mega_moe_backward_w13(
     const torch::Tensor& x_pool,
     const torch::Tensor& padded_expert_counts,
     const int& pool_block_m,
-    const bool& accumulate = false) {
+    const bool& accumulate = false,
+    const bool& use_2cta = false) {
     deep_gemm::sm100_bf16_mega_moe_wgrad_1sm(
         grad_gate_up, x_pool, grad_w13_output,
         padded_expert_counts, pool_block_m,
-        {}, false, "sm100_bf16_mega_moe_wgrad_1sm", accumulate);
+        {}, false, "sm100_bf16_mega_moe_wgrad_1sm", accumulate, use_2cta);
 }
 
 static MegaMoEBackwardCombineArgs make_backward_combine_args(
@@ -752,14 +754,16 @@ static void register_apis(pybind11::module_& m) {
           py::arg("padded_expert_counts"),
           py::arg("pool_block_m"),
           py::arg("route_weight_mode") = "pre_down",
-          py::arg("accumulate") = false);
+          py::arg("accumulate") = false,
+          py::arg("use_2cta") = false);
     m.def("bf16_mega_moe_backward_w13",
           &bf16_mega_moe_backward_w13,
           py::arg("grad_w13_output"),
           py::arg("grad_gate_up"), py::arg("x_pool"),
           py::arg("padded_expert_counts"),
           py::arg("pool_block_m"),
-          py::arg("accumulate") = false);
+          py::arg("accumulate") = false,
+          py::arg("use_2cta") = false);
     m.def("bf16_mega_moe_backward_w2_combine",
           &bf16_mega_moe_backward_w2_combine,
           py::arg("grad_w2_output"),
