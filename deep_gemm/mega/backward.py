@@ -888,6 +888,12 @@ def bf16_mega_moe_backward_dgrad(
     )
 
 
+# Explicit capability marker for cc_counters[25] (kCcSkipDequant) weight-dequant reuse.
+SUPPORTS_CC_SKIP_DEQUANT = True
+SUPPORTS_WGRAD_ACCUMULATE = True
+SUPPORTS_WGRAD_2CTA = True
+
+
 def fp8_fp4_mega_moe_backward_dgrad_swiglu(
     gate_up_output: torch.Tensor,
     grad_h_output: torch.Tensor,
@@ -922,8 +928,20 @@ def fp8_fp4_mega_moe_backward_dgrad_swiglu(
     down_unweighted_output: Optional[torch.Tensor] = None,
     grad_route_output: Optional[torch.Tensor] = None,
     rank_uniform_block_m: bool = False,
+    comm_claim: bool = False,
+    kernel_trace: Optional[torch.Tensor] = None,
+    gate_up_prepared: bool = False,
 ) -> None:
     """Run the production L1 replay, dgrad/SwiGLU, and grad-x dispatch.
+
+    With gate_up_prepared, gate_up_output already holds the forward's saved
+    L1 pre-activation (saved_l1_preact) and the kernel skips the L1 replay.
+    The forward and the replay produce the same bits.
+
+    With comm_claim, every phase takes work from workspace counters instead
+    of a static CTA split and grid barriers, so the launch finishes even when
+    other kernels hold some SMs. Results are bitwise identical. It requires a
+    multi-rank symmetric buffer and direct_remote_grad_x.
 
     POST_DOWN writes BF16 ``score * grad_y`` to ``grad_ye``, retains
     unweighted ``h_act`` in ``h_weighted_output`` for W2 wgrad, and computes
@@ -963,6 +981,15 @@ def fp8_fp4_mega_moe_backward_dgrad_swiglu(
         raise ValueError("direct remote grad-x requires W13 dgrad")
     if direct_remote_grad_x and sym_buffer is None:
         raise ValueError("direct remote grad-x requires a symmetric buffer")
+    if comm_claim:
+        multi = sym_buffer is not None and sym_buffer.group.size() >= 2 and direct_remote_grad_x
+        single = (
+            (sym_buffer is None or sym_buffer.group.size() == 1)
+            and not direct_remote_grad_x
+            and write_grad_x_pool
+        )
+        if not (multi or single):
+            raise ValueError("comm_claim requires multi-rank direct_remote_grad_x or 1-rank write_grad_x_pool")
     if sym_buffer is not None:
         if grad_y is None or topk_weights is None or token_src_metadata is None:
             raise ValueError("in-kernel EP dispatch requires grad_y, topk_weights, " "and token_src_metadata")
@@ -1033,6 +1060,9 @@ def fp8_fp4_mega_moe_backward_dgrad_swiglu(
         grad_y_unweighted_output,
         down_unweighted_output,
         grad_route_output,
+        **({"comm_claim": True} if comm_claim else {}),
+        **({"kernel_trace": kernel_trace} if kernel_trace is not None else {}),
+        **({"gate_up_prepared": True} if gate_up_prepared else {}),
     )
 
 
@@ -1450,9 +1480,16 @@ def bf16_mega_moe_backward_w2(
     padded_expert_counts: torch.Tensor,
     pool_block_m: int,
     route_weight_mode: RouteWeightMode = RouteWeightMode.PRE_DOWN,
+    accumulate: bool = False,
+    use_2cta: bool = False,
 ) -> None:
-    """Run standalone single-CTA BF16 W2 wgrad for local experts."""
+    """Run standalone BF16 W2 wgrad for local experts (1-CTA default; opt-in 2-CTA cluster)."""
     route_weight_mode = RouteWeightMode(route_weight_mode)
+    extra_kwargs = {}
+    if accumulate:
+        extra_kwargs["accumulate"] = True
+    if use_2cta:
+        extra_kwargs["use_2cta"] = True
     _C.bf16_mega_moe_backward_w2(
         grad_w2_output,
         grad_ye,
@@ -1460,6 +1497,7 @@ def bf16_mega_moe_backward_w2(
         padded_expert_counts,
         pool_block_m,
         route_weight_mode.value,
+        **extra_kwargs,
     )
 
 
@@ -1469,14 +1507,22 @@ def bf16_mega_moe_backward_w13(
     x_pool: torch.Tensor,
     padded_expert_counts: torch.Tensor,
     pool_block_m: int,
+    accumulate: bool = False,
+    use_2cta: bool = False,
 ) -> None:
-    """Run standalone single-CTA BF16 combined W1/W3 wgrad."""
+    """Run standalone BF16 combined W1/W3 wgrad (1-CTA default; opt-in 2-CTA cluster)."""
+    extra_kwargs = {}
+    if accumulate:
+        extra_kwargs["accumulate"] = True
+    if use_2cta:
+        extra_kwargs["use_2cta"] = True
     _C.bf16_mega_moe_backward_w13(
         grad_w13_output,
         grad_gate_up,
         x_pool,
         padded_expert_counts,
         pool_block_m,
+        **extra_kwargs,
     )
 
 

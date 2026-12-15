@@ -42,7 +42,10 @@ static void fp8_fp4_mega_moe_backward_dgrad_swiglu_v2(
     const std::string& route_weight_mode,
     const std::optional<torch::Tensor>& grad_y_unweighted_output,
     const std::optional<torch::Tensor>& down_unweighted_output,
-    const std::optional<torch::Tensor>& grad_route_output) {
+    const std::optional<torch::Tensor>& grad_route_output,
+    const bool& comm_claim = false,
+    const std::optional<torch::Tensor>& kernel_trace = std::nullopt,
+    const bool& gate_up_prepared = false) {
     const auto [l1_weights, l1_weights_sf] = l1_weights_tuple;
     const auto [w2_weights, w2_scales] = w2_weights_tuple;
     const auto [w13_weights, w13_scales] = w13_weights_tuple;
@@ -62,7 +65,8 @@ static void fp8_fp4_mega_moe_backward_dgrad_swiglu_v2(
         backward_grad_y, backward_topk_weights,
         backward_grad_route, token_src_metadata, route_weight_mode,
         grad_y_unweighted_output.value_or(grad_ye),
-        down_unweighted_output, grad_route_output);
+        down_unweighted_output, grad_route_output, comm_claim, kernel_trace,
+        gate_up_prepared);
 }
 
 // Legacy raw binding: preserve the original positional ABI and PRE_DOWN
@@ -339,13 +343,16 @@ static void bf16_mega_moe_backward_w2(
     const torch::Tensor& h_weighted,
     const torch::Tensor& padded_expert_counts,
     const int& pool_block_m,
-    const std::string& route_weight_mode) {
+    const std::string& route_weight_mode,
+    const bool& accumulate = false,
+    const bool& use_2cta = false) {
     DG_HOST_ASSERT(
         route_weight_mode == "pre_down" ||
         route_weight_mode == "post_down");
     deep_gemm::sm100_bf16_mega_moe_wgrad_1sm(
         grad_ye, h_weighted, grad_w2_output,
-        padded_expert_counts, pool_block_m);
+        padded_expert_counts, pool_block_m,
+        {}, false, "sm100_bf16_mega_moe_wgrad_1sm", accumulate, use_2cta);
 }
 
 static void bf16_mega_moe_backward_w13(
@@ -353,10 +360,13 @@ static void bf16_mega_moe_backward_w13(
     const torch::Tensor& grad_gate_up,
     const torch::Tensor& x_pool,
     const torch::Tensor& padded_expert_counts,
-    const int& pool_block_m) {
+    const int& pool_block_m,
+    const bool& accumulate = false,
+    const bool& use_2cta = false) {
     deep_gemm::sm100_bf16_mega_moe_wgrad_1sm(
         grad_gate_up, x_pool, grad_w13_output,
-        padded_expert_counts, pool_block_m);
+        padded_expert_counts, pool_block_m,
+        {}, false, "sm100_bf16_mega_moe_wgrad_1sm", accumulate, use_2cta);
 }
 
 static MegaMoEBackwardCombineArgs make_backward_combine_args(
@@ -553,7 +563,10 @@ static void register_apis(pybind11::module_& m) {
           py::arg("route_weight_mode") = "pre_down",
           py::arg("grad_y_unweighted_output") = py::none(),
           py::arg("down_unweighted_output") = py::none(),
-          py::arg("grad_route_output") = py::none());
+          py::arg("grad_route_output") = py::none(),
+          py::arg("comm_claim") = false,
+          py::arg("kernel_trace") = py::none(),
+          py::arg("gate_up_prepared") = false);
     m.def("fp8_fp4_mega_moe_backward_dgrad_swiglu",
           &fp8_fp4_mega_moe_backward_dgrad_swiglu,
           py::arg("gate_up_output"), py::arg("grad_h_output"),
@@ -740,13 +753,17 @@ static void register_apis(pybind11::module_& m) {
           py::arg("h_weighted"),
           py::arg("padded_expert_counts"),
           py::arg("pool_block_m"),
-          py::arg("route_weight_mode") = "pre_down");
+          py::arg("route_weight_mode") = "pre_down",
+          py::arg("accumulate") = false,
+          py::arg("use_2cta") = false);
     m.def("bf16_mega_moe_backward_w13",
           &bf16_mega_moe_backward_w13,
           py::arg("grad_w13_output"),
           py::arg("grad_gate_up"), py::arg("x_pool"),
           py::arg("padded_expert_counts"),
-          py::arg("pool_block_m"));
+          py::arg("pool_block_m"),
+          py::arg("accumulate") = false,
+          py::arg("use_2cta") = false);
     m.def("bf16_mega_moe_backward_w2_combine",
           &bf16_mega_moe_backward_w2_combine,
           py::arg("grad_w2_output"),

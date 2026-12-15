@@ -350,13 +350,30 @@ def fp8_fp4_mega_moe(
     *,
     situ_beta: Optional[float] = None,
     situ_linear_beta: Optional[float] = None,
+    local_claim: bool = False,
+    comm_claim: bool = False,
 ):
     """Run MXFP8/FP4 MegaMoE with an explicit route-weight boundary.
 
     POST_DOWN quantizes the unweighted gated activation for W2 and optionally
     saves each route's exact BF16 unweighted W2 output before applying its
     score at the remote combine write.
+
+    local_claim (one-rank buffers only) launches the kernel without grid-wide
+    barriers: work is claimed in dependency order, so it completes with any
+    number of free SMs. The caller must run deep_gemm.mega.local.LocalPlan.plan
+    on the launch stream before each launch.
+
+    comm_claim (no in-kernel shared experts) launches a multi-rank kernel without
+    grid-wide barriers: dispatch, pull, GEMM and combine work is claimed in
+    dependency order and only the last CTA of each rank meets the other ranks.
+    It completes while other kernels hold any number of SMs, as long as two SMs
+    (one 2-CTA cluster) are free on every rank. Every rank of the group must use the same mode.
     """
+    if local_claim and sym_buffer.group.size() != 1:
+        raise ValueError("local_claim requires a one-rank symmetric buffer")
+    if comm_claim and (local_claim or shared_l1_weights is not None):
+        raise ValueError("comm_claim excludes local_claim and in-kernel shared experts")
     route_weight_mode = RouteWeightMode(route_weight_mode)
     has_explicit_config_tokens = num_config_tokens is not None
     if num_config_tokens is None:
@@ -381,6 +398,11 @@ def fp8_fp4_mega_moe(
     situ_kwargs = {}
     if situ_beta is not None or situ_linear_beta is not None:
         situ_kwargs = dict(situ_beta_opt=situ_beta, situ_linear_beta_opt=situ_linear_beta)
+    claim_kwargs = {}
+    if local_claim:
+        claim_kwargs["local_claim"] = True
+    if comm_claim:
+        claim_kwargs["comm_claim"] = True
     _C.fp8_fp4_mega_moe(
         y,
         l1_weights,
@@ -404,6 +426,7 @@ def fp8_fp4_mega_moe(
         num_config_tokens,
         shared_l1_weights, shared_l2_weights,
         **situ_kwargs,
+        **claim_kwargs,
     )
 
 
@@ -513,7 +536,8 @@ def bf16_mega_moe(y: torch.Tensor,
                   shared_l2_weights: Optional[torch.Tensor] = None,
                   situ_beta: float = 4.0,
                   situ_linear_beta: Optional[float] = None,
-                  l1_up_weights: Optional[torch.Tensor] = None):
+                  l1_up_weights: Optional[torch.Tensor] = None,
+                  local_claim: bool = False):
     """Run BF16 MegaMoE with an explicit route-weight boundary.
 
     ``y`` is BF16 by default. An explicitly supplied FP32 output is supported
@@ -538,7 +562,13 @@ def bf16_mega_moe(y: torch.Tensor,
     A buffer constructed with ``bounded_lag=True`` selects the bounded L1/L2
     task stream. Its ring and schedule are derived from fixed buffer capacity,
     independent of the current rank's token count.
+
+    local_claim (one-rank buffers only) launches without grid-wide barriers,
+    like fp8_fp4_mega_moe. Run deep_gemm.mega.local.LocalPlan.plan on the
+    launch stream first. The in-kernel route-count check is skipped.
     """
+    if local_claim and sym_buffer.group.size() != 1:
+        raise ValueError("local_claim requires a one-rank symmetric buffer")
     situ_kwargs = _situ_kwargs(activation, situ_beta, situ_linear_beta,
                                route_weight_mode, activation_clamp, fast_math)
     weight_kwargs = {}
@@ -617,6 +647,7 @@ def bf16_mega_moe(y: torch.Tensor,
         **situ_kwargs,
         **weight_kwargs,
         **_scoped_num_sms_kwargs(sym_buffer),
+        **({"local_claim": True} if local_claim else {}),
     )
 
 def bf16_mega_moe_side_lora(y: torch.Tensor,
