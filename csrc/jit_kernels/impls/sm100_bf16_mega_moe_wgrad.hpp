@@ -100,6 +100,7 @@ static void sm100_bf16_mega_moe_wgrad_1sm(
         (use_2cta and eligible_2cta) ? 2 : 1);
     DG_HOST_ASSERT(kClusterM == 1 or kClusterM == 2);
     DG_HOST_ASSERT(kClusterM == 1 or not combine.enabled);
+    DG_HOST_ASSERT(kClusterM == 1 or kBlockN == 256);
     DG_HOST_ASSERT(num_sms % kClusterM == 0 and (kClusterM == 1 or (m % kBlockM == 0 and (m / kBlockM) % 2 == 0)));
     const int kStageBytes =
         (kBlockM + kBlockN / kClusterM) * kBlockK * static_cast<int>(sizeof(cutlass::bfloat16_t));

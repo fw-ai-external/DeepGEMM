@@ -367,8 +367,8 @@ def fp8_fp4_mega_moe(
     comm_claim (no in-kernel shared experts) launches a multi-rank kernel without
     grid-wide barriers: dispatch, pull, GEMM and combine work is claimed in
     dependency order and only the last CTA of each rank meets the other ranks.
-    It completes while other kernels hold any number of SMs, as long as one SM
-    is free on every rank. Every rank of the group must use the same mode.
+    It completes while other kernels hold any number of SMs, as long as two SMs
+    (one 2-CTA cluster) are free on every rank. Every rank of the group must use the same mode.
     """
     if local_claim and sym_buffer.group.size() != 1:
         raise ValueError("local_claim requires a one-rank symmetric buffer")

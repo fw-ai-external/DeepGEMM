@@ -2925,6 +2925,44 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
                 explicit_outputs['grad_h'][active_rows],
                 explicit_outputs['h_act'][active_rows])
             assert_direct_route_plane(expected_grad_route)
+            # Regression: PRE_DOWN with aliased h_act/h_weighted and route_grad
+            # must fuse route-grad partials without racing BF16 grad_h stores.
+            aliased_outputs = allocate_outputs(initial_grad_ye)
+            aliased_outputs['h_act'] = aliased_outputs['h_weighted']
+            run_backward(
+                aliased_outputs,
+                route_weight_mode=deep_gemm.RouteWeightMode.PRE_DOWN)
+            for name in ('grad_gate_up', 'h_weighted', 'x_pool',
+                         'grad_x_pool', 'grad_ye'):
+                assert torch.equal(
+                    explicit_outputs[name][active_rows],
+                    aliased_outputs[name][active_rows]), (
+                        f'aliased PRE_DOWN changed {name}')
+            aliased_route_1 = buffer.backward_grad_route[:num_tokens].clone()
+            aliased_outputs_2 = allocate_outputs(initial_grad_ye)
+            aliased_outputs_2['h_act'] = aliased_outputs_2['h_weighted']
+            run_backward(
+                aliased_outputs_2,
+                route_weight_mode=deep_gemm.RouteWeightMode.PRE_DOWN)
+            aliased_route_2 = buffer.backward_grad_route[:num_tokens].clone()
+            assert torch.equal(aliased_route_1, aliased_route_2), (
+                'aliased PRE_DOWN grad_route is non-deterministic (data race)')
+            expected_route_planes = torch.zeros(
+                (num_ranks, buffer.num_max_tokens_per_rank, num_topk),
+                dtype=torch.float32,
+                device='cuda',
+            )
+            expected_route_planes[
+                metadata[:, 0], metadata[:, 1], metadata[:, 2]
+            ] = expected_grad_route
+            if num_ranks > 1:
+                dist.all_reduce(expected_route_planes, group=group)
+            torch.testing.assert_close(
+                aliased_route_1,
+                expected_route_planes[rank_idx, :num_tokens],
+                rtol=5e-4,
+                atol=1e-1,
+            )
             combine_outputs = explicit_outputs
             if args.test_comm_claim:
                 check_comm_claim_backward(

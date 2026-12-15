@@ -4192,7 +4192,7 @@ sm100_fp8_fp4_mega_moe_backward_wave_impl_body(
                                         // Parent store order: grad_h, h_act, h_weighted, grad_gate, grad_up.
                                         // When h_act_output == h_weighted_output (fused wgrad), neither grad_h nor h_act is read after Kernel A
                                         // (PreDown fuses route_grad partials; PostDown reads grad_y * down_unweighted instead).
-                                        if (!kCommClaim || h_act_output != h_weighted_output) {
+                                        if (!fuse_rg && (!kCommClaim || h_act_output != h_weighted_output)) {
                                             *reinterpret_cast<uint32_t*>(grad_h_output + row_offset) = dh_pair;
                                             *reinterpret_cast<uint32_t*>(h_act_output + row_offset) = h_pair;
                                         }
@@ -5525,7 +5525,7 @@ sm100_fp8_fp4_mega_moe_backward_wave_impl_body(
                                                     down));
                                     }
                                 }
-                            } else if (!kBF16Mode && h_act_output == h_weighted_output) {
+                            } else if (kRegW2Fp4 && h_act_output == h_weighted_output) {
                                 constexpr uint32_t kRoutePartials = kNumDgradBlockNs * 4;
                                 const auto* rp = reinterpret_cast<const float*>(grad_h_output) +
                                     static_cast<uint64_t>(pool_row) * kRoutePartials;
