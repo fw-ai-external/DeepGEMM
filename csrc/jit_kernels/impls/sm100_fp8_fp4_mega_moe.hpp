@@ -64,11 +64,17 @@ static void sm100_fp8_fp4_mega_moe(
     const std::optional<torch::Tensor>& saved_l1_acts,
     const std::optional<torch::Tensor>& saved_l1_acts_sf,
     const bool& local_claim = false,
-    const bool& comm_claim = false
+    const bool& comm_claim = false,
+    const std::optional<torch::Tensor>& l1_delta_gate = std::nullopt,
+    const std::optional<torch::Tensor>& l1_delta_up = std::nullopt,
+    const float& l1_delta_scale = 1.0f,
+    const std::optional<torch::Tensor>& saved_h_weighted = std::nullopt
 ) {
     const auto num_ranks = static_cast<int>(sym_buffer_ptrs.size());
     DG_HOST_ASSERT(not local_claim or (num_ranks == 1 and num_shared_experts == 0));
     DG_HOST_ASSERT(not comm_claim or (not local_claim and num_shared_experts == 0));
+    DG_HOST_ASSERT(l1_delta_gate.has_value() == l1_delta_up.has_value());
+    DG_HOST_ASSERT(not (l1_delta_gate.has_value() or saved_h_weighted.has_value()) or num_shared_experts == 0);
     const auto num_experts = num_experts_per_rank * num_ranks;
     const auto num_ring_tokens = static_cast<int>(l1_acts.size(0));
     const auto num_sf_ring_tokens = static_cast<int>(l1_acts_sf.size(0));
@@ -277,7 +283,7 @@ static void __instantiate_kernel() {{
         {}, {},
         {},
         {},
-        {}, {}, {}, {}, {}, {}, {}, {}, {}, {}
+        {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}
     >);
 }};
 )", num_max_tokens_per_rank,
@@ -298,7 +304,7 @@ static void __instantiate_kernel() {{
         to_string(l1_weights.scalar_type()),
         get_activation_type_name(activation), saved_l1_preact.has_value(),
         get_fp8_fp4_route_weight_mode_name(route_weight_mode), saved_down_unweighted.has_value(), saved_l1_acts.has_value(),
-        to_string(situ_beta), to_string(situ_linear_beta), local_claim ? "true" : "false", comm_claim ? "true" : "false"));
+        to_string(situ_beta), to_string(situ_linear_beta), local_claim ? "true" : "false", comm_claim ? "true" : "false", l1_delta_gate.has_value() ? "true" : "false", saved_h_weighted.has_value() ? "true" : "false"));
 
     // Launch
     jit->launch(
@@ -337,7 +343,11 @@ static void __instantiate_kernel() {{
         tensor_map_shared_l2_acts_sf,
         tensor_map_shared_l2_weights,
         tensor_map_shared_l2_weights_sf,
-        sm_locality_domains.data_ptr<uint8_t>());
+        sm_locality_domains.data_ptr<uint8_t>(),
+        l1_delta_gate.has_value() ? l1_delta_gate->data_ptr() : nullptr,
+        l1_delta_up.has_value() ? l1_delta_up->data_ptr() : nullptr,
+        l1_delta_scale,
+        saved_h_weighted.has_value() ? saved_h_weighted->data_ptr() : nullptr);
 }
 
 } // namespace deep_gemm

@@ -388,7 +388,11 @@ static void fp8_fp4_mega_moe(
     const std::optional<float>& situ_beta_opt,
     const std::optional<float>& situ_linear_beta_opt,
     const bool& local_claim,
-    const bool& comm_claim
+    const bool& comm_claim,
+    const std::optional<torch::Tensor>& l1_delta_gate,
+    const std::optional<torch::Tensor>& l1_delta_up,
+    const float& l1_delta_scale,
+    const std::optional<torch::Tensor>& saved_h_weighted
 ) {
     const auto [l1_weights, l1_weights_sf] = l1_weights_tuple;
     const auto [l2_weights, l2_weights_sf] = l2_weights_tuple;
@@ -491,6 +495,24 @@ static void fp8_fp4_mega_moe(
             saved_down_unweighted->size(0) <=
             num_max_pool_tokens);
     }
+    DG_HOST_ASSERT(l1_delta_gate.has_value() == l1_delta_up.has_value());
+    if (l1_delta_gate.has_value()) {
+        for (const auto* t : {&*l1_delta_gate, &*l1_delta_up}) {
+            DG_HOST_ASSERT(t->scalar_type() == torch::kBFloat16);
+            DG_HOST_ASSERT(t->is_contiguous());
+            DG_HOST_ASSERT(t->dim() == 2);
+            DG_HOST_ASSERT(t->size(1) == intermediate_hidden);
+            DG_HOST_ASSERT(t->size(0) > 0 && t->size(0) <= num_max_pool_tokens);
+        }
+        DG_HOST_ASSERT(l1_delta_gate->size(0) == l1_delta_up->size(0));
+    }
+    if (saved_h_weighted.has_value()) {
+        DG_HOST_ASSERT(saved_h_weighted->scalar_type() == torch::kBFloat16);
+        DG_HOST_ASSERT(saved_h_weighted->is_contiguous());
+        DG_HOST_ASSERT(saved_h_weighted->dim() == 2);
+        DG_HOST_ASSERT(saved_h_weighted->size(1) == intermediate_hidden);
+        DG_HOST_ASSERT(saved_h_weighted->size(0) > 0 && saved_h_weighted->size(0) <= num_max_pool_tokens);
+    }
     DG_HOST_ASSERT(
         saved_l1_acts.has_value() ==
         saved_l1_acts_sf.has_value());
@@ -556,7 +578,11 @@ static void fp8_fp4_mega_moe(
                                saved_l1_acts,
                                saved_l1_acts_sf,
                                local_claim,
-                               comm_claim);
+                               comm_claim,
+                               l1_delta_gate,
+                               l1_delta_up,
+                               l1_delta_scale,
+                               saved_h_weighted);
     } else {
         DG_HOST_UNREACHABLE("Unsupported architecture");
     }
@@ -1176,7 +1202,11 @@ static void register_apis(pybind11::module_& m) {
         py::arg("situ_beta_opt") = py::none(),
         py::arg("situ_linear_beta_opt") = py::none(),
         py::arg("local_claim") = false,
-        py::arg("comm_claim") = false);
+        py::arg("comm_claim") = false,
+        py::arg("l1_delta_gate") = py::none(),
+        py::arg("l1_delta_up") = py::none(),
+        py::arg("l1_delta_scale") = 1.0f,
+        py::arg("saved_h_weighted") = py::none());
     m.def("bf16_mega_moe", &bf16_mega_moe,
         py::arg("y"),
         py::arg("l1_weights"),
