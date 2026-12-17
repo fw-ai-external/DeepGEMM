@@ -46,6 +46,8 @@ template <
     float kSituLinearBeta = cute::numeric_limits<float>::infinity(),
     bool kLocalClaim = false,
     bool kCommClaim = false,
+    bool kAddL1Delta = false,
+    bool kSaveHWeighted = false,
     bool kHasShared = (kNumSharedExperts > 0),
     uint32_t L1_SHAPE_N = kIntermediateHidden * 2,
     uint32_t L1_SHAPE_K = kHidden,
@@ -93,7 +95,11 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                             const __grid_constant__ cute::TmaDescriptor tensor_map_shared_l2_acts_sf,
                             const __grid_constant__ cute::TmaDescriptor tensor_map_shared_l2_weights,
                             const __grid_constant__ cute::TmaDescriptor tensor_map_shared_l2_weights_sf,
-                            const uint8_t* sm_locality_domains) {
+                            const uint8_t* sm_locality_domains,
+                            const nv_bfloat16* l1_delta_gate = nullptr,
+                            const nv_bfloat16* l1_delta_up = nullptr,
+                            const float l1_delta_scale = 1.0f,
+                            nv_bfloat16* saved_h_weighted = nullptr) {
 #if (defined(__CUDA_ARCH__) and (__CUDA_ARCH__ >= 1000)) or defined(__CLION_IDE__)
     using Barrier = cutlass::arch::ClusterTransactionBarrier;
     using Allocator = cute::TMEM::Allocator2Sm;
@@ -1222,10 +1228,48 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                 const uint32_t num_valid_store_blocks = math::ceil_div(num_valid_wg_rows, STORE_BLOCK_M_L1);
                 prefetch_prologue(num_valid_store_blocks, raw_values);
 
+                // Precompute per-lane hidden column indices once for the entire tile.
+                uint32_t lane_h_col[2];
+                uint32_t lane_g_out_col[2];
+                uint32_t lane_u_out_col[2];
+                if constexpr (kAddL1Delta || kSaveL1Preact || kSaveHWeighted) {
+                    #pragma unroll
+                    for (uint32_t k = 0; k < 2; ++k) {
+                        const uint32_t hidden_col = warp_idx_in_wg * 16 + (lane_idx / 4) * 2 + k;
+                        const uint32_t gate_col = (hidden_col / 8) * 16 + (hidden_col & 7);
+                        const auto output_col = [=](uint32_t col) {
+                            const uint32_t low = col & 31;
+                            return n_idx + (col & ~31u) + ((low & 1) << 4) + ((low >> 1) & 3) + (low & 8) + ((low & 16) >> 2);
+                        };
+                        lane_g_out_col[k] = output_col(gate_col);
+                        lane_u_out_col[k] = output_col(gate_col + 8);
+                        lane_h_col[k] = (lane_g_out_col[k] >> 4) * 8 + (lane_g_out_col[k] & 7);
+                    }
+                }
+
                 #pragma unroll
                 for (uint32_t s = 0; s < kNumStoreBlocks; ++ s) {
                     if (s >= num_valid_store_blocks)
                         break;
+                    // Hoist L1 delta global loads before TMEM fence to overlap DRAM/L2 latency with TMEM load.
+                    nv_bfloat16 dg_pre[kNumAtomsPerStore][2][2];
+                    nv_bfloat16 du_pre[kNumAtomsPerStore][2][2];
+                    if constexpr (kAddL1Delta) {
+                        if (not task_info.is_shared()) {
+                            #pragma unroll
+                            for (uint32_t i = 0; i < kNumAtomsPerStore; ++i) {
+                                const uint32_t rb = pool_m_idx + epilogue_wg_idx * WG_BLOCK_M + s * STORE_BLOCK_M_L1 + i * ATOM_M + (lane_idx % 4) * 2;
+                                #pragma unroll
+                                for (uint32_t k = 0; k < 2; ++k) {
+                                    const uint32_t hc = lane_h_col[k];
+                                    dg_pre[i][k][0] = (rb + 0 < pool_m_idx + valid_m) ? __ldg(l1_delta_gate + static_cast<uint64_t>(rb + 0) * kIntermediateHidden + hc) : __float2bfloat16_rn(0.0f);
+                                    du_pre[i][k][0] = (rb + 0 < pool_m_idx + valid_m) ? __ldg(l1_delta_up   + static_cast<uint64_t>(rb + 0) * kIntermediateHidden + hc) : __float2bfloat16_rn(0.0f);
+                                    dg_pre[i][k][1] = (rb + 1 < pool_m_idx + valid_m) ? __ldg(l1_delta_gate + static_cast<uint64_t>(rb + 1) * kIntermediateHidden + hc) : __float2bfloat16_rn(0.0f);
+                                    du_pre[i][k][1] = (rb + 1 < pool_m_idx + valid_m) ? __ldg(l1_delta_up   + static_cast<uint64_t>(rb + 1) * kIntermediateHidden + hc) : __float2bfloat16_rn(0.0f);
+                                }
+                            }
+                        }
+                    }
                     wait_and_prefetch_next(s, num_valid_store_blocks, raw_values);
                     auto& store_block_raw_values = raw_values[s % (kNumPrefetchStages + 1)];
 
@@ -1258,72 +1302,41 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                             auto bf16_gate = __float22bfloat162_rn(fp32_values[k * 2 + 0]);
                             auto bf16_up =   __float22bfloat162_rn(fp32_values[k * 2 + 1]);
 
-                            if constexpr (kSaveL1Preact) {
-                                // Each lane owns two rows and two adjacent
-                                // hidden columns. Persist the exact BF16 bits
-                                // before clamp without adding a staged path.
-                                const uint32_t hidden_col =
-                                    warp_idx_in_wg * 16 +
-                                    (lane_idx / 4) * 2 + k;
-                                const uint32_t chunk = hidden_col / 8;
-                                const uint32_t in_chunk =
-                                    hidden_col & 7;
-                                const uint32_t gate_col =
-                                    chunk * 16 + in_chunk;
-                                const uint32_t up_col =
-                                    gate_col + 8;
-                                const auto output_col =
-                                    [=](uint32_t col) {
-                                        const uint32_t low =
-                                            col & 31;
-                                        return n_idx +
-                                            (col & ~31u) +
-                                            ((low & 1) << 4) +
-                                            ((low >> 1) & 3) +
-                                            (low & 8) +
-                                            ((low & 16) >> 2);
-                                    };
-                                const uint32_t row_base =
+                            uint32_t epi_row_base = 0;
+                            uint32_t epi_h_col = 0;
+                            if constexpr (kAddL1Delta || kSaveL1Preact || kSaveHWeighted) {
+                                epi_h_col = lane_h_col[k];
+                                epi_row_base =
                                     pool_m_idx +
                                     epilogue_wg_idx * WG_BLOCK_M +
                                     s * STORE_BLOCK_M_L1 +
                                     i * ATOM_M +
                                     (lane_idx % 4) * 2;
-                                const uint32_t gate_bits =
-                                    *reinterpret_cast<
-                                        const uint32_t*>(
-                                        &bf16_gate);
-                                const uint32_t up_bits =
-                                    *reinterpret_cast<
-                                        const uint32_t*>(
-                                        &bf16_up);
-                                #pragma unroll
-                                for (uint32_t r = 0; r < 2;
-                                     ++r) {
-                                    const uint32_t m_out =
-                                        row_base + r;
-                                    if (m_out <
-                                        pool_m_idx + valid_m) {
-                                        auto* dst =
-                                            reinterpret_cast<
-                                                uint16_t*>(
+                                if constexpr (kAddL1Delta) {
+                                    if (not task_info.is_shared()) {
+                                        float2 g_f = __bfloat1622float2(bf16_gate);
+                                        float2 u_f = __bfloat1622float2(bf16_up);
+                                        g_f.x = __fmaf_rn(l1_delta_scale, __bfloat162float(dg_pre[i][k][0]), g_f.x);
+                                        u_f.x = __fmaf_rn(l1_delta_scale, __bfloat162float(du_pre[i][k][0]), u_f.x);
+                                        g_f.y = __fmaf_rn(l1_delta_scale, __bfloat162float(dg_pre[i][k][1]), g_f.y);
+                                        u_f.y = __fmaf_rn(l1_delta_scale, __bfloat162float(du_pre[i][k][1]), u_f.y);
+                                        bf16_gate = __float22bfloat162_rn(g_f);
+                                        bf16_up = __float22bfloat162_rn(u_f);
+                                    }
+                                }
+                                if constexpr (kSaveL1Preact) {
+                                    const uint32_t gate_bits = *reinterpret_cast<const uint32_t*>(&bf16_gate);
+                                    const uint32_t up_bits = *reinterpret_cast<const uint32_t*>(&bf16_up);
+                                    #pragma unroll
+                                    for (uint32_t r = 0; r < 2; ++r) {
+                                        const uint32_t m_out = epi_row_base + r;
+                                        if (m_out < pool_m_idx + valid_m) {
+                                            auto* dst = reinterpret_cast<uint16_t*>(
                                                 saved_l1_preact +
-                                                static_cast<
-                                                    uint64_t>(
-                                                    m_out) *
-                                                    (2 *
-                                                     kIntermediateHidden));
-                                        dst[output_col(
-                                            gate_col)] =
-                                            static_cast<
-                                                uint16_t>(
-                                                gate_bits >>
-                                                (r * 16));
-                                        dst[output_col(up_col)] =
-                                            static_cast<
-                                                uint16_t>(
-                                                up_bits >>
-                                                (r * 16));
+                                                static_cast<uint64_t>(m_out) * (2 * kIntermediateHidden));
+                                            dst[lane_g_out_col[k]] = static_cast<uint16_t>(gate_bits >> (r * 16));
+                                            dst[lane_u_out_col[k]] = static_cast<uint16_t>(up_bits >> (r * 16));
+                                        }
                                     }
                                 }
                             }
@@ -1389,6 +1402,22 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                             } else {
                                 activation_values[i][k] =
                                     __fmul2_rn(activated, activated_up);
+                            }
+                            if constexpr (kSaveHWeighted) {
+                                if (not task_info.is_shared()) {
+                                    const auto h_bf16 = __float22bfloat162_rn(activation_values[i][k]);
+                                    const uint32_t h_bits = *reinterpret_cast<const uint32_t*>(&h_bf16);
+                                    #pragma unroll
+                                    for (uint32_t r = 0; r < 2; ++r) {
+                                        const uint32_t m_out = epi_row_base + r;
+                                        if (m_out < pool_m_idx + valid_m) {
+                                            reinterpret_cast<uint16_t*>(
+                                                saved_h_weighted +
+                                                static_cast<uint64_t>(m_out) * kIntermediateHidden)[epi_h_col] =
+                                                static_cast<uint16_t>(h_bits >> (r * 16));
+                                        }
+                                    }
+                                }
                             }
                         }
 

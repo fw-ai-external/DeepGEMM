@@ -931,6 +931,7 @@ def fp8_fp4_mega_moe_backward_dgrad_swiglu(
     comm_claim: bool = False,
     kernel_trace: Optional[torch.Tensor] = None,
     gate_up_prepared: bool = False,
+    grad_h_extra: Optional[torch.Tensor] = None,
 ) -> None:
     """Run the production L1 replay, dgrad/SwiGLU, and grad-x dispatch.
 
@@ -1063,6 +1064,7 @@ def fp8_fp4_mega_moe_backward_dgrad_swiglu(
         **({"comm_claim": True} if comm_claim else {}),
         **({"kernel_trace": kernel_trace} if kernel_trace is not None else {}),
         **({"gate_up_prepared": True} if gate_up_prepared else {}),
+        **({"grad_h_extra": grad_h_extra} if grad_h_extra is not None else {}),
     )
 
 
@@ -1636,3 +1638,5 @@ def bf16_mega_moe_backward_w13_combine(
         sym_buffer.topk_idx,
         combine_order_mode.value,
     )
+
+SUPPORTS_GRAD_H_EXTRA = True

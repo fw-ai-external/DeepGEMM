@@ -352,6 +352,10 @@ def fp8_fp4_mega_moe(
     situ_linear_beta: Optional[float] = None,
     local_claim: bool = False,
     comm_claim: bool = False,
+    l1_delta_gate: Optional[torch.Tensor] = None,
+    l1_delta_up: Optional[torch.Tensor] = None,
+    l1_delta_scale: float = 1.0,
+    saved_h_weighted: Optional[torch.Tensor] = None,
 ):
     """Run MXFP8/FP4 MegaMoE with an explicit route-weight boundary.
 
@@ -403,6 +407,14 @@ def fp8_fp4_mega_moe(
         claim_kwargs["local_claim"] = True
     if comm_claim:
         claim_kwargs["comm_claim"] = True
+    if (l1_delta_gate is None) != (l1_delta_up is None):
+        raise ValueError("l1_delta_gate and l1_delta_up must be provided together")
+    if l1_delta_gate is not None:
+        claim_kwargs["l1_delta_gate"] = l1_delta_gate
+        claim_kwargs["l1_delta_up"] = l1_delta_up
+        claim_kwargs["l1_delta_scale"] = float(l1_delta_scale)
+    if saved_h_weighted is not None:
+        claim_kwargs["saved_h_weighted"] = saved_h_weighted
     _C.fp8_fp4_mega_moe(
         y,
         l1_weights,
@@ -791,3 +803,5 @@ def bf16_mega_moe_side_lora(y: torch.Tensor,
         *side_lora_args,
         float(side_lora_scale),
     )
+
+SUPPORTS_L1_DELTA = True
