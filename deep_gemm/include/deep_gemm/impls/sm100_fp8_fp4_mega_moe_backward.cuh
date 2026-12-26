@@ -3148,7 +3148,7 @@ sm100_fp8_fp4_mega_moe_backward_wave_impl_body(
             kNumThreads - kFirstXPoolWarp * 32;
         const uint32_t x_thread_idx =
             (warp_idx - kFirstXPoolWarp) * 32 + lane_idx;
-        if constexpr (!(kBF16Mode && kDispatchInputsPrepared)) {
+        if constexpr (!(kBF16Mode && kDispatchInputsPrepared) && (kBF16Mode || kClearWgradPadding)) {
           constexpr uint32_t kNumXPoolUnits = kCommClaim ? kNumSMs * kCcVirtFactor : 1;
           uint32_t cc_xpool_parity = 0;
           const auto cc_xpool_claim = [&]() -> uint32_t {
@@ -4175,9 +4175,9 @@ sm100_fp8_fp4_mega_moe_backward_wave_impl_body(
                                                 z = gate;
                                                 dz_dgate = 1.0f;
                                             }
-                                            const float neg_exp = (kActivationType == ActivationType::SiTU) ? expf(-z) : __expf(-z);
+                                            const float neg_exp = (kActivationType == ActivationType::SiTU && !kFastMath) ? expf(-z) : __expf(-z);
                                             const float denom = __fadd_rn(1.0f, neg_exp);
-                                            const float sig = (kActivationType == ActivationType::SiTU) ? (1.0f / denom) : __fdividef(1.0f, denom);
+                                            const float sig = (kActivationType == ActivationType::SiTU && !kFastMath) ? (1.0f / denom) : __fdividef(1.0f, denom);
                                             cd_dtype_t h_act_bf16;
                                             cd_dtype_t grad_gate_bf16;
                                             cd_dtype_t grad_up_bf16;
@@ -4228,7 +4228,9 @@ sm100_fp8_fp4_mega_moe_backward_wave_impl_body(
                                             *reinterpret_cast<uint32_t*>(grad_h_output + row_offset) = dh_pair;
                                             *reinterpret_cast<uint32_t*>(h_act_output + row_offset) = h_pair;
                                         }
-                                        *reinterpret_cast<uint32_t*>(h_weighted_output + row_offset) = hw_pair;
+                                        if constexpr (kClearWgradPadding) {
+                                            *reinterpret_cast<uint32_t*>(h_weighted_output + row_offset) = hw_pair;
+                                        }
                                         *reinterpret_cast<uint32_t*>(grad_gate_up_output + act_row + hidden_col) = dg_pair;
                                         *reinterpret_cast<uint32_t*>(grad_gate_up_output + act_row + kIntermediateHidden + hidden_col) = du_pair;
                                     }
