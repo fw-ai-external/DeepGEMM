@@ -4357,9 +4357,8 @@ sm100_fp8_fp4_mega_moe_backward_wave_impl_body(
                                                 dz_dgate = 1.0f;
                                             }
                                             const float neg_exp =
-                                                !kBF16Mode ||
-                                                    (kFastMath &&
-                                                     kActivationType != ActivationType::SiTU)
+                                                ((!kBF16Mode || kFastMath) &&
+                                                 kActivationType != ActivationType::SiTU)
                                                 ? __expf(-z)
                                                 : expf(-z);
                                             const float denom =
@@ -4369,7 +4368,7 @@ sm100_fp8_fp4_mega_moe_backward_wave_impl_body(
                                             cd_dtype_t h_act_bf16;
                                             cd_dtype_t grad_gate_bf16;
                                             cd_dtype_t grad_up_bf16;
-                                            if constexpr (kBF16Mode && kActivationType == ActivationType::SiTU) {
+                                            if constexpr (kActivationType == ActivationType::SiTU) {
                                                 // SiTU fast backward changes only tanh. Keep
                                                 // the precise sigmoid and BF16 boundaries.
                                                 const float tg = kFastMath
@@ -4817,9 +4816,8 @@ sm100_fp8_fp4_mega_moe_backward_wave_impl_body(
                                 dz_dgate = 1.0f;
                             }
                             const float neg_exp =
-                                !kBF16Mode ||
-                                    (kFastMath &&
-                                     kActivationType != ActivationType::SiTU)
+                                ((!kBF16Mode || kFastMath) &&
+                                 kActivationType != ActivationType::SiTU)
                                 ? __expf(-z)
                                 : expf(-z);
                             const float denom =
@@ -4830,7 +4828,7 @@ sm100_fp8_fp4_mega_moe_backward_wave_impl_body(
                             float h_act_fp32 = 0.0f;
                             cd_dtype_t grad_gate_bf16;
                             cd_dtype_t grad_up_bf16;
-                            if constexpr (kBF16Mode && kActivationType == ActivationType::SiTU) {
+                            if constexpr (kActivationType == ActivationType::SiTU) {
                                 // SiTU fast backward changes only tanh. Keep
                                 // the precise sigmoid and BF16 boundaries.
                                 const float tg = kFastMath

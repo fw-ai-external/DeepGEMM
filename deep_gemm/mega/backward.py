@@ -932,6 +932,10 @@ def fp8_fp4_mega_moe_backward_dgrad_swiglu(
     kernel_trace: Optional[torch.Tensor] = None,
     gate_up_prepared: bool = False,
     grad_h_extra: Optional[torch.Tensor] = None,
+    activation: str = "swiglu",
+    situ_beta: float = 4.0,
+    situ_linear_beta: Optional[float] = None,
+    fast_math: bool = False,
 ) -> None:
     """Run the production L1 replay, dgrad/SwiGLU, and grad-x dispatch.
 
@@ -1065,6 +1069,7 @@ def fp8_fp4_mega_moe_backward_dgrad_swiglu(
         **({"kernel_trace": kernel_trace} if kernel_trace is not None else {}),
         **({"gate_up_prepared": True} if gate_up_prepared else {}),
         **({"grad_h_extra": grad_h_extra} if grad_h_extra is not None else {}),
+        **({"activation": activation, "situ_beta": float(situ_beta), "situ_linear_beta": float("inf") if situ_linear_beta is None else float(situ_linear_beta), "fast_math": bool(fast_math)} if activation != "swiglu" or fast_math else {}),
     )
 
 

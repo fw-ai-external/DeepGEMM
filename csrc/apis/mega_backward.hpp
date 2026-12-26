@@ -46,7 +46,11 @@ static void fp8_fp4_mega_moe_backward_dgrad_swiglu_v2(
     const bool& comm_claim = false,
     const std::optional<torch::Tensor>& kernel_trace = std::nullopt,
     const bool& gate_up_prepared = false,
-    const std::optional<torch::Tensor>& grad_h_extra = std::nullopt) {
+    const std::optional<torch::Tensor>& grad_h_extra = std::nullopt,
+    const std::string& activation = "swiglu",
+    const float situ_beta = 4.0f,
+    const float situ_linear_beta = std::numeric_limits<float>::infinity(),
+    const bool fast_math = false) {
     const auto [l1_weights, l1_weights_sf] = l1_weights_tuple;
     const auto [w2_weights, w2_scales] = w2_weights_tuple;
     const auto [w13_weights, w13_scales] = w13_weights_tuple;
@@ -67,7 +71,7 @@ static void fp8_fp4_mega_moe_backward_dgrad_swiglu_v2(
         backward_grad_route, token_src_metadata, route_weight_mode,
         grad_y_unweighted_output.value_or(grad_ye),
         down_unweighted_output, grad_route_output, comm_claim, kernel_trace,
-        gate_up_prepared, grad_h_extra);
+        gate_up_prepared, grad_h_extra, activation, situ_beta, situ_linear_beta, fast_math);
 }
 
 // Legacy raw binding: preserve the original positional ABI and PRE_DOWN
@@ -568,7 +572,11 @@ static void register_apis(pybind11::module_& m) {
           py::arg("comm_claim") = false,
           py::arg("kernel_trace") = py::none(),
           py::arg("gate_up_prepared") = false,
-          py::arg("grad_h_extra") = py::none());
+          py::arg("grad_h_extra") = py::none(),
+          py::arg("activation") = "swiglu",
+          py::arg("situ_beta") = 4.0f,
+          py::arg("situ_linear_beta") = std::numeric_limits<float>::infinity(),
+          py::arg("fast_math") = false);
     m.def("fp8_fp4_mega_moe_backward_dgrad_swiglu",
           &fp8_fp4_mega_moe_backward_dgrad_swiglu,
           py::arg("gate_up_output"), py::arg("grad_h_output"),

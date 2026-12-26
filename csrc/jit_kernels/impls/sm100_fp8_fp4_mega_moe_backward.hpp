@@ -451,7 +451,11 @@ static void sm100_fp8_fp4_mega_moe_backward_dgrad_swiglu(
     const bool& comm_claim = false,
     const std::optional<torch::Tensor>& kernel_trace = std::nullopt,
     const bool& gate_up_prepared = false,
-    const std::optional<torch::Tensor>& grad_h_extra = std::nullopt) {
+    const std::optional<torch::Tensor>& grad_h_extra = std::nullopt,
+    const std::string& activation = "swiglu",
+    const float situ_beta = 4.0f,
+    const float situ_linear_beta = std::numeric_limits<float>::infinity(),
+    const bool fast_math = false) {
     constexpr int block_n = 128;
     constexpr int block_k = 128;
     constexpr int dgrad_block_k = 64;
@@ -797,6 +801,11 @@ static void sm100_fp8_fp4_mega_moe_backward_dgrad_swiglu(
         std::max(num_max_tokens_per_rank, 1),
         std::max(num_topk, 1),
         layout::kMinCandidateBlockM);
+    DG_HOST_ASSERT(activation == "swiglu" || activation == "geglu" || activation == "situ");
+    if (activation == "situ") {
+        DG_HOST_ASSERT(std::isfinite(situ_beta) && situ_beta > 0.0f);
+        DG_HOST_ASSERT(situ_linear_beta > 0.0f);
+    }
     const SM100FP8FP4MegaMoEBackwardWaveRuntime::Args args = {
         .hidden = hidden,
         .intermediate_hidden = intermediate_hidden,
@@ -812,6 +821,10 @@ static void sm100_fp8_fp4_mega_moe_backward_dgrad_swiglu(
         .num_stages = num_stages,
         .num_sms = num_sms,
         .num_ranks = num_ranks,
+        .activation = activation,
+        .situ_beta = situ_beta,
+        .situ_linear_beta = situ_linear_beta,
+        .fast_math = fast_math,
         .route_weight_mode = route_weight_mode,
         .expert_counts = expert_counts.data_ptr<int>(),
         .backward_sym_buffer = backward_sym_buffer,
@@ -946,9 +959,14 @@ static void sm100_fp8_fp4_mega_moe_backward_dgrad_swiglu(
     }
     const auto code =
         SM100FP8FP4MegaMoEBackwardWaveRuntime::generate(args);
+    const std::string act_tag = activation == "swiglu"
+        ? ""
+        : (activation == "situ"
+            ? std::format("_situ_{}_{}_{}", situ_beta, situ_linear_beta, fast_math ? "fm" : "acc")
+            : std::format("_{}", activation));
     const auto runtime = jit->compile(std::format(
-        "sm100_fp8_fp4_mega_moe_backward_dgrad_swiglu_{}_r{}{}{}{}{}",
-        route_weight_mode,
+        "sm100_fp8_fp4_mega_moe_backward_dgrad_swiglu{}_{}_r{}{}{}{}{}",
+        act_tag, route_weight_mode,
         grad_route_output.has_value(), comm_claim ? "_cc" : "",
         gate_up_prepared ? "_gup" : "",
         grad_h_extra.has_value() ? "_ghe" : "",
