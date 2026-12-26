@@ -1923,7 +1923,7 @@ sm100_fp8_fp4_mega_moe_backward_wave_impl_body(
                      "Prepared gate/up only skips the MXFP4 L1 replay");
     // MXFP4 W2 SwiGLU epilogue: each warpgroup owns disjoint row slices of the
     // accumulator, so no smem staging or epilogue-wide named barrier.
-    constexpr bool kRegW2Fp4 = !kBF16Mode && !kRegisterW2Epilogue && (kActivationType == ActivationType::SwiGLU || kActivationType == ActivationType::GeGLU);
+    constexpr bool kRegW2Fp4 = !kBF16Mode && !kRegisterW2Epilogue && (kActivationType == ActivationType::SwiGLU || kActivationType == ActivationType::GeGLU || kActivationType == ActivationType::SiTU);
     // Private phase4 changes only the W13 logical M tile. Physical expert
     // prefixes, token metadata, W2/dY and remote publication retain BLOCK_M
     // (240, or the EP8 trainer's 192); only W13 logical tasks use256.
@@ -4175,19 +4175,40 @@ sm100_fp8_fp4_mega_moe_backward_wave_impl_body(
                                                 z = gate;
                                                 dz_dgate = 1.0f;
                                             }
-                                            const float neg_exp = __expf(-z);
+                                            const float neg_exp = (kActivationType == ActivationType::SiTU) ? expf(-z) : __expf(-z);
                                             const float denom = __fadd_rn(1.0f, neg_exp);
-                                            const float sig = __fdividef(1.0f, denom);
-                                            const float activated_gate = __fmul_rn(gate, sig);
-                                            const cd_dtype_t h_act_bf16 = cd_dtype_t(__fmul_rn(activated_gate, up));
-                                            const float one_minus_sig = __fsub_rn(1.0f, sig);
-                                            const float gate_sig = __fmul_rn(gate, sig);
-                                            const float activation_grad = __fadd_rn(
-                                                sig, __fmul_rn(__fmul_rn(gate_sig, one_minus_sig), dz_dgate));
-                                            const cd_dtype_t grad_gate_bf16 = cd_dtype_t(
-                                                gate_in_range ? __fmul_rn(__fmul_rn(grad_h, up), activation_grad) : 0.0f);
-                                            const cd_dtype_t grad_up_bf16 = cd_dtype_t(
-                                                up_in_range ? __fmul_rn(grad_h, activated_gate) : 0.0f);
+                                            const float sig = (kActivationType == ActivationType::SiTU) ? (1.0f / denom) : __fdividef(1.0f, denom);
+                                            cd_dtype_t h_act_bf16;
+                                            cd_dtype_t grad_gate_bf16;
+                                            cd_dtype_t grad_up_bf16;
+                                            if constexpr (kActivationType == ActivationType::SiTU) {
+                                                const float tg = kFastMath ? __tanhf(gate / kSituBeta) : tanhf(gate / kSituBeta);
+                                                const float sg = __fmul_rn(__fmul_rn(kSituBeta, tg), sig);
+                                                float su = up;
+                                                float du = 1.0f;
+                                                if constexpr (kSituLinearBeta != cute::numeric_limits<float>::infinity()) {
+                                                    const float tu = kFastMath ? __tanhf(up / kSituLinearBeta) : tanhf(up / kSituLinearBeta);
+                                                    su = __fmul_rn(kSituLinearBeta, tu);
+                                                    du = kFastMath ? __fsub_rn(1.0f, __fmul_rn(tu, tu)) : __fmaf_rn(-tu, tu, 1.0f);
+                                                }
+                                                const float dg = kFastMath
+                                                    ? __fadd_rn(__fmul_rn(__fsub_rn(1.0f, __fmul_rn(tg, tg)), sig), __fmul_rn(sg, __fsub_rn(1.0f, sig)))
+                                                    : __fmaf_rn(__fmaf_rn(-tg, tg, 1.0f), sig, __fmul_rn(sg, __fsub_rn(1.0f, sig)));
+                                                h_act_bf16 = cd_dtype_t(__fmul_rn(sg, su));
+                                                grad_gate_bf16 = cd_dtype_t(__fmul_rn(__fmul_rn(grad_h, su), dg));
+                                                grad_up_bf16 = cd_dtype_t(__fmul_rn(__fmul_rn(grad_h, sg), du));
+                                            } else {
+                                                const float activated_gate = __fmul_rn(gate, sig);
+                                                h_act_bf16 = cd_dtype_t(__fmul_rn(activated_gate, up));
+                                                const float one_minus_sig = __fsub_rn(1.0f, sig);
+                                                const float gate_sig = __fmul_rn(gate, sig);
+                                                const float activation_grad = __fadd_rn(
+                                                    sig, __fmul_rn(__fmul_rn(gate_sig, one_minus_sig), dz_dgate));
+                                                grad_gate_bf16 = cd_dtype_t(
+                                                    gate_in_range ? __fmul_rn(__fmul_rn(grad_h, up), activation_grad) : 0.0f);
+                                                grad_up_bf16 = cd_dtype_t(
+                                                    up_in_range ? __fmul_rn(grad_h, activated_gate) : 0.0f);
+                                            }
                                             const cd_dtype_t h_weighted_bf16 =
                                                 kRouteWeightMode == RouteWeightMode::PostDown
                                                 ? h_act_bf16
