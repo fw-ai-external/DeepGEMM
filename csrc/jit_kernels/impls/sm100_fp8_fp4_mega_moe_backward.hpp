@@ -577,11 +577,12 @@ static void sm100_fp8_fp4_mega_moe_backward_dgrad_swiglu(
     if (route_weight_mode == "post_down") {
         DG_HOST_ASSERT(
             route_weights.scalar_type() == torch::kFloat);
-        DG_HOST_ASSERT(
-            grad_y_unweighted_output.has_value());
-        DG_HOST_ASSERT(
-            down_unweighted_output.has_value());
-        DG_HOST_ASSERT(grad_route_output.has_value());
+        if (grad_route_output.has_value()) {
+            DG_HOST_ASSERT(
+                grad_y_unweighted_output.has_value());
+            DG_HOST_ASSERT(
+                down_unweighted_output.has_value());
+        }
     }
     DG_HOST_ASSERT(
         w2_weights.scalar_type() ==

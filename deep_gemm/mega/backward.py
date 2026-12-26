@@ -957,16 +957,13 @@ def fp8_fp4_mega_moe_backward_dgrad_swiglu(
         if route_weights.dtype != torch.float32:
             raise TypeError(
                 "post_down requires FP32 route_weights")
-        if grad_y_unweighted_output is None:
-            raise ValueError(
-                "post_down requires grad_y_unweighted_output")
-        if down_unweighted_output is None:
-            raise ValueError(
-                "post_down requires saved down_unweighted_output")
-        if grad_route_output is None and sym_buffer is None:
-            raise ValueError(
-                "post_down without a symmetric buffer requires "
-                "grad_route_output")
+        if grad_route_output is not None or sym_buffer is not None:
+            if grad_y_unweighted_output is None:
+                raise ValueError(
+                    "post_down with route gradients requires grad_y_unweighted_output")
+            if down_unweighted_output is None:
+                raise ValueError(
+                    "post_down with route gradients requires saved down_unweighted_output")
     elif grad_y_unweighted_output is None:
         grad_y_unweighted_output = grad_ye
     backward_grad_y = None
