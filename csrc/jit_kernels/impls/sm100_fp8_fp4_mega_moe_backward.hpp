@@ -274,6 +274,7 @@ public:
         bool comm_claim = false;
         bool gate_up_prepared = false;
         const cutlass::bfloat16_t* grad_h_extra = nullptr;
+        bool write_wgrad_inputs = true;
         deep_jit::cuda::LaunchOptions launch_args;
     };
 
@@ -307,7 +308,7 @@ static void __instantiate_kernel() {{
             {},
             {},
             {},
-            {}, {}, {}, {}, 128, 128, {}, {}, {}, {}, {}, {}
+            {}, {}, {}, {}, 128, 128, {}, {}, {}, {}, {}, {}, {}
         >);
 }};
 )",
@@ -345,7 +346,8 @@ static void __instantiate_kernel() {{
             args.consume_dy_blocks ? "true" : "false", args.backward_phase,
             args.comm_claim ? "true" : "false",
             args.gate_up_prepared ? "true" : "false",
-            args.grad_h_extra != nullptr ? "true" : "false");
+            args.grad_h_extra != nullptr ? "true" : "false",
+            args.write_wgrad_inputs ? "true" : "false");
     }
 
     static void launch(const auto& kernel, const Args& args) {
@@ -455,7 +457,8 @@ static void sm100_fp8_fp4_mega_moe_backward_dgrad_swiglu(
     const std::string& activation = "swiglu",
     const float situ_beta = 4.0f,
     const float situ_linear_beta = std::numeric_limits<float>::infinity(),
-    const bool fast_math = false) {
+    const bool fast_math = false,
+    const bool write_wgrad_inputs = true) {
     constexpr int block_n = 128;
     constexpr int block_k = 128;
     constexpr int dgrad_block_k = 64;
@@ -561,6 +564,7 @@ static void sm100_fp8_fp4_mega_moe_backward_dgrad_swiglu(
             down_unweighted_output->size(0) <= num_pool_rows);
     }
     if (grad_h_extra.has_value()) {
+        DG_HOST_ASSERT(grad_h_extra->is_cuda() && grad_h_extra->device() == grad_ye.device());
         DG_HOST_ASSERT(grad_h_extra->scalar_type() == torch::kBFloat16);
         DG_HOST_ASSERT(grad_h_extra->is_contiguous());
         DG_HOST_ASSERT(grad_h_extra->sizes() == torch::IntArrayRef({num_pool_rows, intermediate_hidden}));
@@ -806,6 +810,7 @@ static void sm100_fp8_fp4_mega_moe_backward_dgrad_swiglu(
     if (activation == "situ") {
         DG_HOST_ASSERT(std::isfinite(situ_beta) && situ_beta > 0.0f);
         DG_HOST_ASSERT(situ_linear_beta > 0.0f);
+        DG_HOST_ASSERT(activation_limit <= 0.0f || std::isinf(activation_limit));
     }
     const SM100FP8FP4MegaMoEBackwardWaveRuntime::Args args = {
         .hidden = hidden,
@@ -949,6 +954,7 @@ static void sm100_fp8_fp4_mega_moe_backward_dgrad_swiglu(
         .comm_claim = comm_claim,
         .gate_up_prepared = gate_up_prepared,
         .grad_h_extra = grad_h_extra.has_value() ? reinterpret_cast<const cutlass::bfloat16_t*>(grad_h_extra->data_ptr<at::BFloat16>()) : nullptr,
+        .write_wgrad_inputs = write_wgrad_inputs,
         .launch_args = make_mega_moe_launch_options(
             num_sms, 1024, smem_size, 2),
     };
@@ -966,11 +972,12 @@ static void sm100_fp8_fp4_mega_moe_backward_dgrad_swiglu(
             ? std::format("_situ_{}_{}_{}", situ_beta, situ_linear_beta, fast_math ? "fm" : "acc")
             : std::format("_{}", activation));
     const auto runtime = jit->compile(std::format(
-        "sm100_fp8_fp4_mega_moe_backward_dgrad_swiglu{}_{}_r{}{}{}{}{}",
+        "sm100_fp8_fp4_mega_moe_backward_dgrad_swiglu{}_{}_r{}{}{}{}{}{}",
         act_tag, route_weight_mode,
         grad_route_output.has_value(), comm_claim ? "_cc" : "",
         gate_up_prepared ? "_gup" : "",
         grad_h_extra.has_value() ? "_ghe" : "",
+        !write_wgrad_inputs ? "_nowg" : "",
         kernel_trace.has_value() ? "_trace" : ""), code);
     SM100FP8FP4MegaMoEBackwardWaveRuntime::launch(runtime, args);
 }

@@ -91,6 +91,16 @@ static void sm100_fp8_fp4_mega_moe(
         layout::get_num_max_pool_tokens(
             num_ranks, num_max_tokens_per_rank, num_topk,
             num_experts_per_rank);
+    if (l1_delta_gate.has_value()) {
+        for (const auto* t : {&*l1_delta_gate, &*l1_delta_up}) {
+            DG_HOST_ASSERT(t->size(0) % config.block_m == 0);
+            DG_HOST_ASSERT(t->size(0) <= num_max_pool_tokens);
+        }
+    }
+    if (saved_h_weighted.has_value()) {
+        DG_HOST_ASSERT(saved_h_weighted->size(0) % config.block_m == 0);
+        DG_HOST_ASSERT(saved_h_weighted->size(0) <= num_max_pool_tokens);
+    }
     if (saved_l1_preact.has_value()) {
         DG_HOST_ASSERT(saved_l1_preact->scalar_type() == torch::kBFloat16);
         DG_HOST_ASSERT(saved_l1_preact->is_contiguous());

@@ -410,13 +410,16 @@ static void fp8_fp4_mega_moe(
     DG_HOST_ASSERT(shared_l1_weights_tuple_opt.has_value() == shared_l2_weights_tuple_opt.has_value());
 
     // Activation checks
-    const auto situ_beta = situ_beta_opt.value_or(1.0f);
+    const auto situ_beta = situ_beta_opt.value_or(4.0f);
     const auto situ_linear_beta = situ_linear_beta_opt.value_or(std::numeric_limits<float>::infinity());
-    DG_HOST_ASSERT(situ_beta > 0);
+    DG_HOST_ASSERT(std::isfinite(situ_beta) and situ_beta > 0);
     DG_HOST_ASSERT(situ_linear_beta > 0);
     const auto activation_clamp =
         activation_clamp_opt.value_or(std::numeric_limits<float>::infinity());
     DG_HOST_ASSERT(activation_clamp >= 0);
+    if (activation == "situ") {
+        DG_HOST_ASSERT(!activation_clamp_opt.has_value() || std::isinf(*activation_clamp_opt));
+    }
 
     // Tensor checks
     const auto arch_major = jit->device.get_arch_major();
@@ -497,7 +500,9 @@ static void fp8_fp4_mega_moe(
     }
     DG_HOST_ASSERT(l1_delta_gate.has_value() == l1_delta_up.has_value());
     if (l1_delta_gate.has_value()) {
+        DG_HOST_ASSERT(std::isfinite(l1_delta_scale));
         for (const auto* t : {&*l1_delta_gate, &*l1_delta_up}) {
+            DG_HOST_ASSERT(t->is_cuda() && t->device() == y.device());
             DG_HOST_ASSERT(t->scalar_type() == torch::kBFloat16);
             DG_HOST_ASSERT(t->is_contiguous());
             DG_HOST_ASSERT(t->dim() == 2);
@@ -507,6 +512,7 @@ static void fp8_fp4_mega_moe(
         DG_HOST_ASSERT(l1_delta_gate->size(0) == l1_delta_up->size(0));
     }
     if (saved_h_weighted.has_value()) {
+        DG_HOST_ASSERT(saved_h_weighted->is_cuda() && saved_h_weighted->device() == y.device());
         DG_HOST_ASSERT(saved_h_weighted->scalar_type() == torch::kBFloat16);
         DG_HOST_ASSERT(saved_h_weighted->is_contiguous());
         DG_HOST_ASSERT(saved_h_weighted->dim() == 2);

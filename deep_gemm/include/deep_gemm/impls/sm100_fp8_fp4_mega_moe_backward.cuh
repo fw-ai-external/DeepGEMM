@@ -1753,7 +1753,8 @@ template <
         768,
     bool kConsumeDyBlocks = false, int kSplitPhase = 0, bool kCommClaim = false,
     bool kGateUpPrepared = false,
-    bool kHasGradHExtra = false>
+    bool kHasGradHExtra = false,
+    bool kWriteWgradInputs = true>
 __device__ __forceinline__ void
 sm100_fp8_fp4_mega_moe_backward_wave_impl_body(
     const int* expert_counts,
@@ -2176,6 +2177,7 @@ sm100_fp8_fp4_mega_moe_backward_wave_impl_body(
     constexpr uint32_t kNumCcCounters = 32;
     constexpr uint32_t kCcRouteDone = 24;
     constexpr uint32_t kCcSkipDequant = 25;
+    constexpr uint32_t kCcPostDownClaim = 26, kCcPostDownDone = 27;
     constexpr uint32_t kCcPullChunk = 4, kCcRouteChunk = 4;
     constexpr uint32_t kCcXPoolNamedBarrierIdx = 14;
     constexpr uint32_t kCcRingStages = 4;
@@ -3148,7 +3150,7 @@ sm100_fp8_fp4_mega_moe_backward_wave_impl_body(
             kNumThreads - kFirstXPoolWarp * 32;
         const uint32_t x_thread_idx =
             (warp_idx - kFirstXPoolWarp) * 32 + lane_idx;
-        if constexpr (!(kBF16Mode && kDispatchInputsPrepared) && (kBF16Mode || kClearWgradPadding)) {
+        if constexpr (!(kBF16Mode && kDispatchInputsPrepared) && (kBF16Mode || kWriteWgradInputs)) {
           constexpr uint32_t kNumXPoolUnits = kCommClaim ? kNumSMs * kCcVirtFactor : 1;
           uint32_t cc_xpool_parity = 0;
           const auto cc_xpool_claim = [&]() -> uint32_t {
@@ -3390,82 +3392,102 @@ sm100_fp8_fp4_mega_moe_backward_wave_impl_body(
              kRouteWeightMode ==
                  RouteWeightMode::PostDown) &&
             !kDispatchInputsPrepared) {
-            uint32_t grad_pool_block_offset = 0;
-            #pragma unroll
-            for (uint32_t expert_idx = 0;
-                 expert_idx < kNumExperts; ++expert_idx) {
-                const uint32_t num_tokens =
-                    static_cast<uint32_t>(
-                        __ldg(expert_counts + expert_idx));
-                const uint32_t num_padded_tokens =
-                    math::ceil_div(num_tokens, BLOCK_M) *
-                    BLOCK_M;
-                for (uint64_t linear =
-                         static_cast<uint64_t>(blockIdx.x) *
-                             kNumThreads +
-                         threadIdx.x;
-                     linear <
-                         static_cast<uint64_t>(
-                             num_padded_tokens) *
-                             kHidden;
-                     linear +=
-                         static_cast<uint64_t>(kNumSMs) *
-                         kNumThreads) {
-                    const uint32_t token_idx =
-                        linear / kHidden;
-                    const uint32_t col =
-                        linear -
-                        static_cast<uint64_t>(token_idx) *
-                            kHidden;
-                    const uint32_t pool_row =
-                        grad_pool_block_offset * BLOCK_M +
-                        token_idx;
-                    grad_ye_output[
-                        static_cast<uint64_t>(pool_row) *
-                            kHidden +
-                        col] =
-                        token_idx >= num_tokens
-                        ? cd_dtype_t(0.0f)
-                        : kRouteWeightMode ==
-                                  RouteWeightMode::PostDown
-                        ? cd_dtype_t(
-                              static_cast<float>(
-                                  grad_y_unweighted_output[
-                                      static_cast<uint64_t>(
-                                          pool_row) *
-                                          kHidden +
-                                      col]) *
-                              (route_weights_fp32 != nullptr
-                                   ? route_weights_fp32[
-                                         pool_row]
-                                   : static_cast<float>(
-                                         route_weights[
-                                             pool_row])))
-                        : grad_y_unweighted_output[
-                              static_cast<uint64_t>(
-                                  pool_row) *
-                                  kHidden +
-                              col];
+            auto run_post_down_unit = [&](uint32_t unit_idx, uint32_t unit_stride) {
+                uint32_t grad_pool_block_offset = 0;
+                #pragma unroll
+                for (uint32_t expert_idx = 0;
+                     expert_idx < kNumExperts; ++expert_idx) {
+                    const uint32_t num_tokens =
+                        static_cast<uint32_t>(
+                            __ldg(expert_counts + expert_idx));
+                    const uint32_t num_padded_tokens =
+                        math::ceil_div(num_tokens, BLOCK_M) *
+                        BLOCK_M;
+                    for (uint64_t linear =
+                             static_cast<uint64_t>(unit_idx) *
+                                 kNumThreads +
+                             threadIdx.x;
+                         linear <
+                             static_cast<uint64_t>(
+                                 num_padded_tokens) *
+                                 kHidden;
+                         linear +=
+                             static_cast<uint64_t>(unit_stride) *
+                             kNumThreads) {
+                        const uint32_t token_idx =
+                            linear / kHidden;
+                        const uint32_t col =
+                            linear -
+                            static_cast<uint64_t>(token_idx) *
+                                kHidden;
+                        const uint32_t pool_row =
+                            grad_pool_block_offset * BLOCK_M +
+                            token_idx;
+                        grad_ye_output[
+                            static_cast<uint64_t>(pool_row) *
+                                kHidden +
+                            col] =
+                            token_idx >= num_tokens
+                            ? cd_dtype_t(0.0f)
+                            : kRouteWeightMode ==
+                                      RouteWeightMode::PostDown
+                            ? cd_dtype_t(
+                                  static_cast<float>(
+                                      grad_y_unweighted_output[
+                                          static_cast<uint64_t>(
+                                              pool_row) *
+                                              kHidden +
+                                          col]) *
+                                  (route_weights_fp32 != nullptr
+                                       ? route_weights_fp32[
+                                             pool_row]
+                                       : static_cast<float>(
+                                             route_weights[
+                                                 pool_row])))
+                            : grad_y_unweighted_output[
+                                  static_cast<uint64_t>(
+                                      pool_row) *
+                                      kHidden +
+                                  col];
+                    }
+                    grad_pool_block_offset +=
+                        math::ceil_div(num_tokens, BLOCK_M);
                 }
-                grad_pool_block_offset +=
-                    math::ceil_div(num_tokens, BLOCK_M);
-            }
-            if constexpr (kBF16Mode) {
-                constexpr uint32_t
-                    kW2GradInputGridSyncIndex = 0;
-                trace_begin(6);
-                comm::grid_sync<
-                    kNumSMs,
-                    kW2GradInputGridSyncIndex>(
-                    backward_workspace, blockIdx.x,
-                    threadIdx.x,
-                    []() { __syncthreads(); });
-                trace_end(6);
+            };
+            if constexpr (kCommClaim) {
+                constexpr uint32_t kNumPostDownUnits = kNumSMs * kCcVirtFactor;
+                uint32_t num_pd_done = 0;
+                for (uint32_t unit = cc_claim_cta(kCcPostDownClaim); unit < kNumPostDownUnits;
+                     unit = cc_claim_cta(kCcPostDownClaim)) {
+                    run_post_down_unit(unit, kNumPostDownUnits);
+                    ++num_pd_done;
+                }
+                if (threadIdx.x == 0) {
+                    __threadfence();
+                    if (num_pd_done > 0)
+                        ptx::red_add_rel(cc_counters + kCcPostDownDone, num_pd_done);
+                    cc_wait_count(kCcPostDownDone, kNumPostDownUnits);
+                }
+                __syncthreads();
             } else {
-                // Standalone MXFP4 backward has no symmetric Workspace.
-                // Reuse its launch-epoch grid state for the same publication
-                // barrier before W2 dgrad consumes weighted grad-y.
-                full_grid_phase_barrier(6);
+                run_post_down_unit(blockIdx.x, kNumSMs);
+                if constexpr (kBF16Mode) {
+                    constexpr uint32_t
+                        kW2GradInputGridSyncIndex = 0;
+                    trace_begin(6);
+                    comm::grid_sync<
+                        kNumSMs,
+                        kW2GradInputGridSyncIndex>(
+                        backward_workspace, blockIdx.x,
+                        threadIdx.x,
+                        []() { __syncthreads(); });
+                    trace_end(6);
+                } else {
+                    // Standalone MXFP4 backward has no symmetric Workspace.
+                    // Reuse its launch-epoch grid state for the same publication
+                    // barrier before W2 dgrad consumes weighted grad-y.
+                    full_grid_phase_barrier(6);
+                }
             }
         }
         if constexpr (kCommClaim) {
@@ -4139,13 +4161,14 @@ sm100_fp8_fp4_mega_moe_backward_wave_impl_body(
                                         const uint32_t gate_pair = gate_pre[k][j];
                                         const uint32_t up_pair = up_pre[k][j];
                                         const float route_weight = rw_pre[j];
-                                        uint32_t h_pair = 0, hw_pair = 0, dg_pair = 0, du_pair = 0;
+                                        uint32_t h_pair = 0, hw_pair = 0, dg_pair = 0, du_pair = 0, grad_h_sum_pair = 0;
                                         #pragma unroll
                                         for (uint32_t half = 0; half < 2; ++half) {
                                             cd_dtype_t grad_h_w2 = reinterpret_cast<const cd_dtype_t*>(&dh_pair)[half];
                                             if constexpr (kHasGradHExtra) {
                                                 const cd_dtype_t ghe = reinterpret_cast<const cd_dtype_t*>(&ghe_pre[k][j])[half];
                                                 grad_h_w2 = cd_dtype_t(__fadd_rn(static_cast<float>(grad_h_w2), static_cast<float>(ghe)));
+                                                grad_h_sum_pair |= static_cast<uint32_t>(*reinterpret_cast<const uint16_t*>(&grad_h_w2)) << (16*half);
                                             }
                                             const cd_dtype_t grad_h_bf16 =
                                                 kRouteWeightMode == RouteWeightMode::PostDown
@@ -4175,6 +4198,7 @@ sm100_fp8_fp4_mega_moe_backward_wave_impl_body(
                                                 z = gate;
                                                 dz_dgate = 1.0f;
                                             }
+                                            // In MXFP4 kRegW2Fp4, SiTU fast_math=True uses __expf/__fdividef to match FP8 forward; fast_math=False keeps precise expf and 1.0f/denom.
                                             const float neg_exp = (kActivationType == ActivationType::SiTU && !kFastMath) ? expf(-z) : __expf(-z);
                                             const float denom = __fadd_rn(1.0f, neg_exp);
                                             const float sig = (kActivationType == ActivationType::SiTU && !kFastMath) ? (1.0f / denom) : __fdividef(1.0f, denom);
@@ -4195,8 +4219,8 @@ sm100_fp8_fp4_mega_moe_backward_wave_impl_body(
                                                     ? __fadd_rn(__fmul_rn(__fsub_rn(1.0f, __fmul_rn(tg, tg)), sig), __fmul_rn(sg, __fsub_rn(1.0f, sig)))
                                                     : __fmaf_rn(__fmaf_rn(-tg, tg, 1.0f), sig, __fmul_rn(sg, __fsub_rn(1.0f, sig)));
                                                 h_act_bf16 = cd_dtype_t(__fmul_rn(sg, su));
-                                                grad_gate_bf16 = cd_dtype_t(__fmul_rn(__fmul_rn(grad_h, su), dg));
-                                                grad_up_bf16 = cd_dtype_t(__fmul_rn(__fmul_rn(grad_h, sg), du));
+                                                grad_gate_bf16 = cd_dtype_t(gate_in_range ? __fmul_rn(__fmul_rn(grad_h, su), dg) : 0.0f);
+                                                grad_up_bf16 = cd_dtype_t(up_in_range ? __fmul_rn(__fmul_rn(grad_h, sg), du) : 0.0f);
                                             } else {
                                                 const float activated_gate = __fmul_rn(gate, sig);
                                                 h_act_bf16 = cd_dtype_t(__fmul_rn(activated_gate, up));
@@ -4225,10 +4249,10 @@ sm100_fp8_fp4_mega_moe_backward_wave_impl_body(
                                         // When h_act_output == h_weighted_output (fused wgrad), neither grad_h nor h_act is read after Kernel A
                                         // (PreDown fuses route_grad partials; PostDown reads grad_y * down_unweighted instead).
                                         if (!fuse_rg && (!kCommClaim || h_act_output != h_weighted_output)) {
-                                            *reinterpret_cast<uint32_t*>(grad_h_output + row_offset) = dh_pair;
+                                            *reinterpret_cast<uint32_t*>(grad_h_output + row_offset) = kHasGradHExtra ? grad_h_sum_pair : dh_pair;
                                             *reinterpret_cast<uint32_t*>(h_act_output + row_offset) = h_pair;
                                         }
-                                        if constexpr (kClearWgradPadding) {
+                                        if constexpr (kWriteWgradInputs) {
                                             *reinterpret_cast<uint32_t*>(h_weighted_output + row_offset) = hw_pair;
                                         }
                                         *reinterpret_cast<uint32_t*>(grad_gate_up_output + act_row + hidden_col) = dg_pair;
@@ -4302,16 +4326,18 @@ sm100_fp8_fp4_mega_moe_backward_wave_impl_body(
                                         const uint32_t dh_pair = j ? q1 : q0;
                                         const uint32_t gate_pair = *reinterpret_cast<const uint32_t*>(gate_up_output + gate_offset);
                                         const uint32_t up_pair = *reinterpret_cast<const uint32_t*>(gate_up_output + gate_offset + kIntermediateHidden);
-                                        uint32_t h_pair = 0, dg_pair = 0, du_pair = 0;
+                                        uint32_t h_pair = 0, dg_pair = 0, du_pair = 0, grad_h_sum_pair = 0;
+                                        uint32_t ghe_pair_reg = 0u;
+                                        if constexpr (kHasGradHExtra) {
+                                            ghe_pair_reg = __ldg(reinterpret_cast<const uint32_t*>(grad_h_extra + row_offset));
+                                        }
                                         #pragma unroll
-                                        const uint32_t ghe_pair_reg = kHasGradHExtra
-                                            ? __ldg(reinterpret_cast<const uint32_t*>(grad_h_extra + row_offset))
-                                            : 0u;
                                         for (uint32_t half = 0; half < 2; ++half) {
                                             cd_dtype_t grad_h_w2 = reinterpret_cast<const cd_dtype_t*>(&dh_pair)[half];
                                             if constexpr (kHasGradHExtra) {
                                                 const cd_dtype_t ghe = reinterpret_cast<const cd_dtype_t*>(&ghe_pair_reg)[half];
                                                 grad_h_w2 = cd_dtype_t(__fadd_rn(static_cast<float>(grad_h_w2), static_cast<float>(ghe)));
+                                                grad_h_sum_pair |= static_cast<uint32_t>(*reinterpret_cast<const uint16_t*>(&grad_h_w2)) << (16*half);
                                             }
                                             const float grad_h = static_cast<float>(grad_h_w2);
                                             const float gate_unclamped = static_cast<float>(reinterpret_cast<const cd_dtype_t*>(&gate_pair)[half]);
@@ -4560,7 +4586,7 @@ sm100_fp8_fp4_mega_moe_backward_wave_impl_body(
                                             du_pair |= static_cast<uint32_t>(*reinterpret_cast<const uint16_t*>(&grad_up_bf16)) << (16*half);
                                         }
                                         // Post-down policy: preserve all parent stores, including aliases.
-                                        *reinterpret_cast<uint32_t*>(grad_h_output + row_offset) = dh_pair;
+                                        *reinterpret_cast<uint32_t*>(grad_h_output + row_offset) = kHasGradHExtra ? grad_h_sum_pair : dh_pair;
                                         *reinterpret_cast<uint32_t*>(h_act_output + row_offset) = h_pair;
                                         *reinterpret_cast<uint32_t*>(h_weighted_output + row_offset) = h_pair;
                                         *reinterpret_cast<uint32_t*>(grad_gate_up_output + gate_offset) = dg_pair;
@@ -4879,8 +4905,8 @@ sm100_fp8_fp4_mega_moe_backward_wave_impl_body(
                                           __fmaf_rn(-tg, tg, 1.0f), sig,
                                           __fmul_rn(sg, __fsub_rn(1.0f, sig)));
                                 h_act_bf16 = cd_dtype_t(__fmul_rn(sg, su));
-                                grad_gate_bf16 = cd_dtype_t(__fmul_rn(__fmul_rn(grad_h, su), dg));
-                                grad_up_bf16 = cd_dtype_t(__fmul_rn(__fmul_rn(grad_h, sg), du));
+                                grad_gate_bf16 = cd_dtype_t(gate_in_range ? __fmul_rn(__fmul_rn(grad_h, su), dg) : 0.0f);
+                                grad_up_bf16 = cd_dtype_t(up_in_range ? __fmul_rn(__fmul_rn(grad_h, sg), du) : 0.0f);
                             } else if constexpr (
                                 kBF16Mode &&
                                 kActivationType ==
@@ -7008,7 +7034,8 @@ template <
         768,
     bool kConsumeDyBlocks = false, int kSplitPhase = 0, bool kCommClaim = false,
     bool kGateUpPrepared = false,
-    bool kHasGradHExtra = false>
+    bool kHasGradHExtra = false,
+    bool kWriteWgradInputs = true>
 CUTLASS_GLOBAL __launch_bounds__(kNumThreads, 1) void
 sm100_fp8_fp4_mega_moe_backward_wave_impl(
     const int* expert_counts,
@@ -7072,7 +7099,7 @@ sm100_fp8_fp4_mega_moe_backward_wave_impl(
         kWriteGradXPool, kClearWgradPadding, kComputeRouteGrad, kTraceKernel,
         kVectorizedGradXStore, kWideGradXStore, kSituBeta, kSituLinearBeta,
         kSeparateW13, kNumNonEpilogueThreads, kNumEpilogueThreads, kNumThreads,
-        kConsumeDyBlocks, kSplitPhase, kCommClaim, kGateUpPrepared, kHasGradHExtra>(
+        kConsumeDyBlocks, kSplitPhase, kCommClaim, kGateUpPrepared, kHasGradHExtra, kWriteWgradInputs>(
         expert_counts, backward_sym_buffer, backward_workspace, backward_grad_y,
         backward_x, backward_topk_weights, backward_grad_route, token_src_metadata,
         num_topk, num_pool_rows, num_acts_rows, acts_sf_stride,
@@ -7121,7 +7148,8 @@ template <
         768,
     bool kConsumeDyBlocks = false, int kSplitPhase = 0, bool kCommClaim = false,
     bool kGateUpPrepared = false,
-    bool kHasGradHExtra = false>
+    bool kHasGradHExtra = false,
+    bool kWriteWgradInputs = true>
 CUTLASS_GLOBAL __maxnreg__(56) void
 sm100_fp8_fp4_mega_moe_backward_wave_impl_pipeline(
     const int* expert_counts,
@@ -7185,7 +7213,7 @@ sm100_fp8_fp4_mega_moe_backward_wave_impl_pipeline(
         kWriteGradXPool, kClearWgradPadding, kComputeRouteGrad, kTraceKernel,
         kVectorizedGradXStore, kWideGradXStore, kSituBeta, kSituLinearBeta,
         kSeparateW13, kNumNonEpilogueThreads, kNumEpilogueThreads, kNumThreads,
-        kConsumeDyBlocks, kSplitPhase, kCommClaim, kGateUpPrepared, kHasGradHExtra>(
+        kConsumeDyBlocks, kSplitPhase, kCommClaim, kGateUpPrepared, kHasGradHExtra, kWriteWgradInputs>(
         expert_counts, backward_sym_buffer, backward_workspace, backward_grad_y,
         backward_x, backward_topk_weights, backward_grad_route, token_src_metadata,
         num_topk, num_pool_rows, num_acts_rows, acts_sf_stride,

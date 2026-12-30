@@ -373,6 +373,16 @@ def fp8_fp4_mega_moe(
     dependency order and only the last CTA of each rank meets the other ranks.
     It completes while other kernels hold any number of SMs, as long as two SMs
     (one 2-CTA cluster) are free on every rank. Every rank of the group must use the same mode.
+
+    Optional split-LoRA hooks (mutually independent, default off, require no in-kernel shared experts):
+      - ``l1_delta_gate`` / ``l1_delta_up`` (contiguous BF16 ``[pool_rows, intermediate_hidden]`` with
+        ``pool_rows % block_m == 0``) add ``l1_delta_scale * delta`` into L1 gate/up pre-activations
+        in registers before clamp/activation.
+      - ``saved_h_weighted`` (contiguous BF16 ``[pool_rows, intermediate_hidden]`` with
+        ``pool_rows % block_m == 0``) records the exact BF16 W2 input (route-weighted ``h`` in
+        ``PRE_DOWN`` mode; unweighted ``h_act`` in ``POST_DOWN`` mode).
+    SiTU activation requires an unclamped activation (``activation_clamp`` None or ``+inf``) and
+    defaults ``situ_beta`` to 4.0 when omitted, matching backward.
     """
     if local_claim and sym_buffer.group.size() != 1:
         raise ValueError("local_claim requires a one-rank symmetric buffer")
@@ -384,7 +394,8 @@ def fp8_fp4_mega_moe(
         num_config_tokens = y.size(0)
     if (
         (saved_l1_preact is not None or saved_l1_acts is not None or
-         saved_down_unweighted is not None) and
+         saved_down_unweighted is not None or l1_delta_gate is not None or
+         saved_h_weighted is not None) and
         not has_explicit_config_tokens and
         sym_buffer.group.size() > 1
     ):
@@ -399,6 +410,13 @@ def fp8_fp4_mega_moe(
             op=dist.ReduceOp.MAX,
             group=sym_buffer.group)
         num_config_tokens = int(rank_uniform_num_tokens.item())
+    if activation == "situ":
+        if activation_clamp is not None and not math.isinf(float(activation_clamp)):
+            raise ValueError("SiTU requires an unclamped activation")
+        if situ_beta is None:
+            situ_beta = 4.0
+        if not math.isfinite(float(situ_beta)) or float(situ_beta) <= 0.0:
+            raise ValueError("situ_beta must be positive and finite")
     situ_kwargs = {}
     if situ_beta is not None or situ_linear_beta is not None:
         situ_kwargs = dict(situ_beta_opt=situ_beta, situ_linear_beta_opt=situ_linear_beta)
@@ -410,9 +428,12 @@ def fp8_fp4_mega_moe(
     if (l1_delta_gate is None) != (l1_delta_up is None):
         raise ValueError("l1_delta_gate and l1_delta_up must be provided together")
     if l1_delta_gate is not None:
+        scale_f = float(l1_delta_scale)
+        if not math.isfinite(scale_f):
+            raise ValueError("l1_delta_scale must be finite")
         claim_kwargs["l1_delta_gate"] = l1_delta_gate
         claim_kwargs["l1_delta_up"] = l1_delta_up
-        claim_kwargs["l1_delta_scale"] = float(l1_delta_scale)
+        claim_kwargs["l1_delta_scale"] = scale_f
     if saved_h_weighted is not None:
         claim_kwargs["saved_h_weighted"] = saved_h_weighted
     _C.fp8_fp4_mega_moe(
