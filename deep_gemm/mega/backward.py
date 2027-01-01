@@ -931,6 +931,12 @@ def fp8_fp4_mega_moe_backward_dgrad_swiglu(
     comm_claim: bool = False,
     kernel_trace: Optional[torch.Tensor] = None,
     gate_up_prepared: bool = False,
+    grad_h_extra: Optional[torch.Tensor] = None,
+    activation: str = "swiglu",
+    situ_beta: float = 4.0,
+    situ_linear_beta: Optional[float] = None,
+    fast_math: bool = False,
+    write_wgrad_inputs: bool = True,
 ) -> None:
     """Run the production L1 replay, dgrad/SwiGLU, and grad-x dispatch.
 
@@ -940,28 +946,45 @@ def fp8_fp4_mega_moe_backward_dgrad_swiglu(
 
     With comm_claim, every phase takes work from workspace counters instead
     of a static CTA split and grid barriers, so the launch finishes even when
-    other kernels hold some SMs. Results are bitwise identical. It requires a
-    multi-rank symmetric buffer and direct_remote_grad_x.
+    other kernels hold some SMs. Results are bitwise identical. Supports
+    multi-rank PRE_DOWN direct_remote_grad_x and 1-rank write_grad_x_pool
+    (both PRE_DOWN and POST_DOWN).
 
     POST_DOWN writes BF16 ``score * grad_y`` to ``grad_ye``, retains
     unweighted ``h_act`` in ``h_weighted_output`` for W2 wgrad, and computes
-    ``grad_route_output = dot(grad_y_unweighted, down_unweighted)``.
+    ``grad_route_output = dot(grad_y_unweighted, down_unweighted)``. For
+    frozen-router 1-rank POST_DOWN (``grad_route_output=None`` and
+    ``grad_y_unweighted_output=None``), the kernel aliases
+    ``grad_y_unweighted_output`` to ``grad_ye`` and multiplies ``grad_ye``
+    in-place by ``route_weights`` (so callers must pass unweighted ``grad_y``
+    in ``grad_ye`` and expect it to be overwritten in-place).
+
+    Optional ``grad_h_extra`` (BF16 ``[num_pool_rows, intermediate_hidden]``)
+    is added into ``grad_h_w2`` before activation VJP and ``grad_route``
+    reduction (and written to ``grad_h_output``). Set ``write_wgrad_inputs=False``
+    to skip writing ``x_pool_output`` and ``h_weighted_output`` when W13/W2
+    base weights are frozen (independent of ``clear_wgrad_padding``).
+    SiTU requires an unclamped activation (``activation_limit <= 0`` or ``+inf``);
+    ``fast_math=True`` uses ``__expf``/``__fdividef`` in MXFP4 ``kRegW2Fp4`` to
+    match FP8 forward, whereas ``fast_math=False`` keeps precise ``expf`` and
+    ``1.0f / denom``.
     """
+    if activation == "situ":
+        lim = float(activation_limit)
+        if lim > 0.0 and not math.isinf(lim):
+            raise ValueError("SiTU requires an unclamped activation (activation_limit <= 0 or +inf)")
     route_weight_mode = RouteWeightMode(route_weight_mode)
     if route_weight_mode is RouteWeightMode.POST_DOWN:
         if route_weights.dtype != torch.float32:
             raise TypeError(
                 "post_down requires FP32 route_weights")
-        if grad_y_unweighted_output is None:
-            raise ValueError(
-                "post_down requires grad_y_unweighted_output")
-        if down_unweighted_output is None:
-            raise ValueError(
-                "post_down requires saved down_unweighted_output")
-        if grad_route_output is None and sym_buffer is None:
-            raise ValueError(
-                "post_down without a symmetric buffer requires "
-                "grad_route_output")
+        if grad_route_output is not None or sym_buffer is not None:
+            if grad_y_unweighted_output is None:
+                raise ValueError(
+                    "post_down with route gradients requires grad_y_unweighted_output")
+            if down_unweighted_output is None:
+                raise ValueError(
+                    "post_down with route gradients requires saved down_unweighted_output")
     elif grad_y_unweighted_output is None:
         grad_y_unweighted_output = grad_ye
     backward_grad_y = None
@@ -1063,6 +1086,9 @@ def fp8_fp4_mega_moe_backward_dgrad_swiglu(
         **({"comm_claim": True} if comm_claim else {}),
         **({"kernel_trace": kernel_trace} if kernel_trace is not None else {}),
         **({"gate_up_prepared": True} if gate_up_prepared else {}),
+        **({"grad_h_extra": grad_h_extra} if grad_h_extra is not None else {}),
+        **({"activation": activation, "situ_beta": float(situ_beta), "situ_linear_beta": float("inf") if situ_linear_beta is None else float(situ_linear_beta), "fast_math": bool(fast_math)} if activation != "swiglu" or fast_math else {}),
+        **({"write_wgrad_inputs": False} if not write_wgrad_inputs else {}),
     )
 
 
@@ -1636,3 +1662,5 @@ def bf16_mega_moe_backward_w13_combine(
         sym_buffer.topk_idx,
         combine_order_mode.value,
     )
+
+SUPPORTS_GRAD_H_EXTRA = True
